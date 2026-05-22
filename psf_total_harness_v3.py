@@ -1,0 +1,1558 @@
+#!/usr/bin/env python3
+"""
+Strong PS-form index-analysis test harness for the MCST LLVM internship task.
+
+The harness generates many valid input files for a tested solution, runs the
+solution, and compares its output with the expected answer: yes/no/maybe.
+
+Design goals:
+  * catch parser bugs: signs, whitespace, term/factor order, INT_MIN;
+  * catch semantic bugs: byte-range overlap, different loop iterations,
+    induction step/modulo constraints, right-bound reachability;
+  * catch normalization bugs: common invariant cancellation, commutative
+    products, repeated variables, split coefficients, zero factors;
+  * catch hard semantic cases: invariant*induction terms, invariant parity/modulo
+    no-cases, 50 distinct invariants, huge access sizes;
+  * catch robustness/performance bugs: many terms, many factors, large constants;
+  * avoid relying only on hand-written examples: randomized and exhaustive-style
+    exact-oracle tests are generated for invariant-free PS-forms with l/r within [-100, 100];
+  * use small-world invariant enumeration to construct valid maybe tests with real
+    yes/no witnesses, without treating the finite domain as a fake full oracle.
+
+Default generated inputs are intended to stay inside the normal task contract.
+Use --include-risky for extra robustness tests that may be outside the official
+input contract, such as step=0 or empty-loop-like ranges.
+
+Usage examples:
+  python3 psf_total_harness.py ./psf
+  python3 psf_total_harness.py ./psf --profile deep --seed 42
+  python3 psf_total_harness.py ./psf --only overlap,two_iteration,random_exact
+  python3 psf_total_harness.py --dump-dir tests --profile deep
+  python3 psf_total_harness.py --list-generators
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+
+Factor = Union[int, str]
+Assignment = Dict[str, int]
+
+
+@dataclass(frozen=True)
+class Case:
+    kind: str
+    name: str
+    input_text: str
+    expected: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Expr:
+    # Sum of products. A term [] is interpreted as 1, but generators normally
+    # avoid empty terms and use [1] instead.
+    terms: Tuple[Tuple[Factor, ...], ...]
+
+    def __add__(self, other: "Expr") -> "Expr":
+        return Expr(self.terms + other.terms)
+
+    def neg(self) -> "Expr":
+        return Expr(tuple(((-1,),) + () if False else tuple([-1, *term]) for term in self.terms))
+
+    def eval(self, assignment: Assignment) -> int:
+        total = 0
+        for term in self.terms:
+            product = 1
+            for factor in term:
+                if isinstance(factor, int):
+                    product *= factor
+                else:
+                    product *= assignment[factor]
+            total += product
+        return total
+
+    def variables(self) -> set[str]:
+        result: set[str] = set()
+        for term in self.terms:
+            for factor in term:
+                if isinstance(factor, str):
+                    result.add(factor)
+        return result
+
+    def render(self, rng: random.Random, style: str = "mixed") -> str:
+        if not self.terms:
+            return "0"
+
+        pieces: List[str] = []
+        for index, term in enumerate(self.terms):
+            text = render_term(term, rng, style)
+            if index == 0:
+                pieces.append(text)
+                continue
+
+            # Sometimes render negative terms as '+ -N*x', sometimes as '- N*x'.
+            if text.startswith("-") and rng.random() < 0.55:
+                op = random_spaces(rng) + "-" + random_spaces(rng)
+                pieces.append(op + text[1:].lstrip())
+            else:
+                op = random_spaces(rng) + "+" + random_spaces(rng)
+                pieces.append(op + text)
+        return "".join(pieces) if pieces else "0"
+
+
+def expr(*terms: Sequence[Factor]) -> Expr:
+    return Expr(tuple(tuple(term) for term in terms))
+
+
+def const_expr(value: int) -> Expr:
+    if value == 0:
+        return Expr(tuple())
+    return expr((value,))
+
+
+def affine_expr(var: str, const: int, coef: int) -> Expr:
+    terms: List[Tuple[Factor, ...]] = []
+    if const != 0:
+        terms.append((const,))
+    if coef != 0:
+        terms.append((coef, var))
+    return Expr(tuple(terms))
+
+
+def random_spaces(rng: random.Random) -> str:
+    return " " * rng.randint(0, 4)
+
+
+def render_factor(factor: Factor) -> str:
+    return str(factor)
+
+
+def render_term(term: Sequence[Factor], rng: random.Random, style: str) -> str:
+    if not term:
+        return "1"
+
+    factors = list(term)
+    if style in {"mixed", "shuffle"} and len(factors) > 1 and rng.random() < 0.55:
+        rng.shuffle(factors)
+
+    sep = random_spaces(rng) + "*" + random_spaces(rng)
+    return sep.join(render_factor(f) for f in factors)
+
+
+def make_input(var: str, left: int, right: int, step: int,
+               size1: int, size2: int, psf1: str, psf2: str) -> str:
+    return f"{var} {left} {right} {step}\n{size1} {size2}\n{psf1}\n{psf2}\n"
+
+
+def iter_values(left: int, right: int, step: int) -> List[int]:
+    if step == 0:
+        return [left] if left == right else []
+
+    values: List[int] = []
+    if step > 0:
+        value = left
+        while value <= right:
+            values.append(value)
+            value += step
+    else:
+        value = left
+        while value >= right:
+            values.append(value)
+            value += step
+    return values
+
+
+def ranges_intersect(addr1: int, size1: int, addr2: int, size2: int) -> bool:
+    # [addr1, addr1 + size1 - 1] intersects [addr2, addr2 + size2 - 1]
+    return addr1 <= addr2 + size2 - 1 and addr2 <= addr1 + size1 - 1
+
+
+def exact_expr_expected(left: int, right: int, step: int,
+                        size1: int, size2: int,
+                        induction_var: str,
+                        psf1: Expr, psf2: Expr,
+                        fixed_assignment: Optional[Assignment] = None) -> str:
+    values = iter_values(left, right, step)
+    fixed_assignment = dict(fixed_assignment or {})
+
+    for v1 in values:
+        a1_assignment = dict(fixed_assignment)
+        a1_assignment[induction_var] = v1
+        addr1 = psf1.eval(a1_assignment)
+        for v2 in values:
+            a2_assignment = dict(fixed_assignment)
+            a2_assignment[induction_var] = v2
+            addr2 = psf2.eval(a2_assignment)
+            if ranges_intersect(addr1, size1, addr2, size2):
+                return "yes"
+    return "no"
+
+
+def linear_expected(left: int, right: int, step: int,
+                    size1: int, size2: int,
+                    c1: int, k1: int, c2: int, k2: int) -> str:
+    return exact_expr_expected(left, right, step, size1, size2, "i",
+                               affine_expr("i", c1, k1), affine_expr("i", c2, k2))
+
+
+def shuffled_sum(rng: random.Random, terms: Sequence[str]) -> str:
+    filtered = [term for term in terms if term and term != "0"]
+    if not filtered:
+        return "0"
+    filtered = list(filtered)
+    rng.shuffle(filtered)
+    return (random_spaces(rng) + "+" + random_spaces(rng)).join(filtered)
+
+
+def simple_expr_to_str(var: str, const: int, coef: int) -> str:
+    return affine_expr(var, const, coef).render(random.Random(0), "plain")
+
+
+# ---------------------------------------------------------------------------
+# Fixed bug-targeted generators
+# ---------------------------------------------------------------------------
+
+def gen_official_examples(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "official", "official_yes_different_iterations",
+        make_input("i", 0, 99, 1, 8, 8,
+                   "A + 8000*x + 8*i",
+                   "A + 8000*x + 8*i + 80"),
+        "yes",
+        "Official yes pattern: same invariant part, conflict across different iterations."
+    )
+    yield Case(
+        "official", "official_no_step_range",
+        make_input("j", -8, 8, 2, 1, 1,
+                   "2*x + 2*y + j",
+                   "19 + j + 2 * x + 2 * y"),
+        "no",
+        "Official no pattern: invariant part cancels, induction range cannot cover offset 19."
+    )
+    yield Case(
+        "official", "official_maybe_unknown_invariant",
+        make_input("k", 0, 100, 1, 4, 4,
+                   "80 + 4*k",
+                   "c + 80 + 4*k"),
+        "maybe",
+        "Official maybe pattern with smaller right bound; unknown c can create or remove dependence."
+    )
+
+
+def gen_overlap(_: random.Random, __: int) -> Iterator[Case]:
+    cases = [
+        ("same_size_overlap_at_last_byte", 4, 4, "100", "103", "yes",
+         "[100..103] intersects [103..106], although base addresses differ."),
+        ("same_size_adjacent_no_overlap", 4, 4, "100", "104", "no",
+         "[100..103] and [104..107] are adjacent but not overlapping."),
+        ("first_wide_second_inside_first", 8, 1, "100", "107", "yes",
+         "Second operation touches the last byte of the first operation."),
+        ("first_wide_second_after_first", 8, 1, "100", "108", "no",
+         "Second operation starts immediately after the first operation."),
+        ("second_wide_first_inside_second", 1, 8, "107", "100", "yes",
+         "First operation touches the last byte of the second operation."),
+        ("second_wide_first_after_second", 1, 8, "108", "100", "no",
+         "First operation starts immediately after the second operation."),
+        ("overlap_from_left_side", 8, 8, "100", "93", "yes",
+         "Second interval [93..100] intersects first interval [100..107]."),
+        ("huge_cell_overlap", 64, 64, "1000", "1063", "yes",
+         "Large access sizes catch solutions that assume only 1/4/8-byte cells."),
+        ("huge_cell_no_overlap", 64, 64, "1000", "1064", "no",
+         "Boundary after a 64-byte access should not overlap."),
+    ]
+    for name, s1, s2, p1, p2, expected, reason in cases:
+        yield Case("overlap", name, make_input("i", 0, 0, 1, s1, s2, p1, p2), expected, reason)
+
+
+def gen_two_iteration(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "two_iteration", "conflict_only_on_different_iterations",
+        make_input("i", 0, 20, 1, 1, 1, "8*i", "8*i + 40"),
+        "yes",
+        "Requires i1 - i2 = 5; checking only the same iteration gives no."
+    )
+    yield Case(
+        "two_iteration", "no_because_offset_not_multiple",
+        make_input("i", 0, 20, 1, 1, 1, "8*i", "8*i + 44"),
+        "no",
+        "Exact equality requires 8*(i1-i2)=44, impossible over integers."
+    )
+    yield Case(
+        "two_iteration", "overlap_makes_near_miss_yes",
+        make_input("i", 0, 20, 1, 4, 4, "8*i", "8*i + 6"),
+        "yes",
+        "Exact equality is impossible, but byte ranges overlap when i1-i2=1."
+    )
+    yield Case(
+        "two_iteration", "different_iteration_with_negative_coef",
+        make_input("i", -10, 10, 1, 1, 1, "-3*i", "-3*i + 9"),
+        "yes",
+        "Requires i1-i2=-3 because coefficient is negative."
+    )
+
+
+def gen_step_modulo(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "step_modulo", "even_step_exact_no",
+        make_input("i", 0, 10, 2, 1, 1, "i", "i + 1"),
+        "no",
+        "All induction values are even; exact difference 1 is impossible."
+    )
+    yield Case(
+        "step_modulo", "even_step_overlap_yes",
+        make_input("i", 0, 10, 2, 2, 2, "i", "i + 1"),
+        "yes",
+        "Same base address does not occur, but size-2 ranges overlap."
+    )
+    yield Case(
+        "step_modulo", "step_three_scaled_yes",
+        make_input("i", -9, 9, 3, 1, 1, "2*i", "2*i + 6"),
+        "yes",
+        "i1-i2=3 is reachable; scaled difference becomes 6."
+    )
+    yield Case(
+        "step_modulo", "step_three_scaled_no",
+        make_input("i", -9, 9, 3, 1, 1, "2*i", "2*i + 2"),
+        "no",
+        "2*(i1-i2) is always divisible by 6, so offset 2 is impossible."
+    )
+    yield Case(
+        "step_modulo", "right_bound_not_reached",
+        make_input("i", 0, 10, 4, 1, 1, "i", "10"),
+        "no",
+        "Values are 0,4,8; the right bound 10 is not an actual induction value."
+    )
+
+
+def gen_parser(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "parser", "leading_minus_and_spaces",
+        make_input("i", 0, 10, 1, 1, 1,
+                   "   -8   *   i   +   10",
+                   "10 - 8*i"),
+        "yes",
+        "Leading negative term and arbitrary spaces should parse correctly."
+    )
+    yield Case(
+        "parser", "plus_negative_constant",
+        make_input("i", 0, 10, 1, 1, 1,
+                   "5 + -3*i",
+                   "5 - 3*i"),
+        "yes",
+        "A negative constant may appear after '+'."
+    )
+    yield Case(
+        "parser", "minus_negative_constant",
+        make_input("i", 0, 10, 1, 1, 1,
+                   "5 - -3*i",
+                   "5 + 3*i"),
+        "yes",
+        "Tests '- -3' tokenization."
+    )
+    yield Case(
+        "parser", "no_spaces_anywhere",
+        make_input("i", 0, 20, 1, 4, 4,
+                   "A+8000*x+8*i",
+                   "A+8000*x+8*i+80"),
+        "yes",
+        "Parser must not rely on spaces around operators."
+    )
+    yield Case(
+        "parser", "many_spaces_and_tabs_like_blanks",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "  1    *    x    *    y   +    2  ",
+                   "2 + y * x"),
+        "yes",
+        "Arbitrary spaces and factor order inside a product."
+    )
+    yield Case(
+        "parser", "int_min_constant",
+        make_input("i", -100, -100, 1, 1, 1,
+                   "-2147483648",
+                   "-2147483648"),
+        "yes",
+        "INT_MIN must be parsed without overflowing a positive int first."
+    )
+    yield Case(
+        "parser", "int_max_with_negative_induction_coef",
+        make_input("i", -100, 100, 1, 1, 1,
+                   "2147483647 - i",
+                   "2147483647 + -1*i"),
+        "yes",
+        "Equivalent forms with INT_MAX and a negative induction coefficient."
+    )
+
+
+def gen_normalization(_: random.Random, __: int) -> Iterator[Case]:
+    fixed = [
+        ("combine_like_linear_invariant_terms", "x + x + i", "2*x + i", "x+x and 2*x must normalize to the same monomial."),
+        ("commutative_product_terms", "x*y + y*x + 3*i", "2*y*x + 3*i", "x*y and y*x are the same product."),
+        ("repeated_variable_power_terms", "x*x + x*x + i", "2*x*x + i", "Repeated variables must not be collapsed into a set."),
+        ("subtract_like_terms", "5*x - 2*x + i", "3*x + i", "Like terms with negative signs should combine."),
+        ("cancel_to_zero", "x - x + i", "i", "Unknown invariant cancels completely; answer must not be maybe."),
+        ("multiply_by_one_and_minus_one", "1*x + -1*y + i", "x - y + i", "1 and -1 factors should be handled."),
+        ("zero_terms_do_not_create_maybe", "0*x + i", "i", "A zero coefficient should eliminate the unknown variable."),
+        ("split_induction_coefficient", "3*i + 5*i + 7", "8*i + 7", "Split induction terms must combine."),
+    ]
+    for name, p1, p2, reason in fixed:
+        yield Case("normalization", name, make_input("i", -10, 10, 1, 1, 1, p1, p2), "yes", reason)
+
+
+def gen_maybe(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "maybe", "single_unknown_shift",
+        make_input("i", 0, 100, 1, 4, 4,
+                   "80 + 4*i",
+                   "c + 80 + 4*i"),
+        "maybe",
+        "c=0 gives conflict; c=1000000 gives no conflict."
+    )
+    yield Case(
+        "maybe", "unknown_base_address",
+        make_input("i", 0, 10, 1, 1, 1,
+                   "i",
+                   "i + c"),
+        "maybe",
+        "Unknown c may be 0 or may separate the accesses."
+    )
+    yield Case(
+        "maybe", "unknown_after_nonlinear_same_part",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "x*x",
+                   "x*x + c"),
+        "maybe",
+        "The x*x part cancels, but independent c remains unknown."
+    )
+    yield Case(
+        "maybe", "not_maybe_after_unknown_cancels",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "2*x",
+                   "x + x"),
+        "yes",
+        "A solution that returns maybe merely because it sees x is too weak."
+    )
+    yield Case(
+        "maybe", "unknown_product_shift",
+        make_input("i", -5, 5, 1, 1, 1,
+                   "i",
+                   "i + x*y"),
+        "maybe",
+        "x*y can be 0 or very large."
+    )
+    yield Case(
+        "maybe", "case_distinct_unknowns",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "A",
+                   "a"),
+        "maybe",
+        "A and a are different unknowns; they can be equal or not."
+    )
+
+
+def gen_case_sensitivity(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "case_sensitivity", "uppercase_and_lowercase_are_different",
+        make_input("i", 0, 0, 1, 1, 1, "A", "a"),
+        "maybe",
+        "A and a are distinct invariant variables."
+    )
+    yield Case(
+        "case_sensitivity", "induction_lowercase_vs_invariant_uppercase",
+        make_input("a", 0, 0, 1, 1, 1, "A", "a"),
+        "maybe",
+        "a is induction, A is invariant; A may or may not equal 0."
+    )
+    yield Case(
+        "case_sensitivity", "same_case_cancels",
+        make_input("i", 0, 0, 1, 1, 1, "A + i", "A"),
+        "yes",
+        "Same uppercase variable cancels; i=0 gives exact equality."
+    )
+    yield Case(
+        "case_sensitivity", "induction_uppercase",
+        make_input("I", -3, 3, 1, 1, 1, "I + x", "x + 2"),
+        "yes",
+        "Uppercase induction variable name is valid and distinct from lowercase i."
+    )
+
+
+def gen_loop_edges(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case("loop_edges", "single_iteration_yes", make_input("i", 5, 5, 1, 1, 1, "i", "5"), "yes", "left == right means one induction value.")
+    yield Case("loop_edges", "single_iteration_no", make_input("i", 5, 5, 1, 1, 1, "i", "6"), "no", "Single induction value 5 cannot equal 6.")
+    yield Case("loop_edges", "negative_step_yes", make_input("i", 10, 0, -2, 1, 1, "i", "i - 4"), "yes", "Values 10,8,6,4,2,0 make difference 4 reachable.")
+    yield Case("loop_edges", "negative_step_no", make_input("i", 10, 0, -2, 1, 1, "i", "i - 1"), "no", "Difference between two even values cannot be 1.")
+    yield Case("loop_edges", "non_dividing_range_last_value_yes", make_input("i", 0, 10, 3, 1, 1, "i", "9"), "yes", "Values are 0,3,6,9; 9 is reached.")
+    yield Case("loop_edges", "non_dividing_range_right_not_reached_no", make_input("i", 0, 10, 3, 1, 1, "i", "10"), "no", "Right bound 10 is not reached.")
+    yield Case("loop_edges", "left_negative_right_positive", make_input("i", -5, 5, 2, 1, 1, "i", "1"), "yes", "Values -5,-3,-1,1,3,5 include 1.")
+    yield Case("loop_edges", "left_negative_right_positive_gap", make_input("i", -5, 5, 2, 1, 1, "i", "0"), "no", "The sequence -5,-3,-1,1,3,5 skips 0.")
+
+
+def gen_large_constants(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case("large_constants", "int_max_exact", make_input("i", 0, 0, 1, 1, 1, "2147483647", "2147483647"), "yes", "INT_MAX constant should be accepted.")
+    yield Case("large_constants", "int_min_exact", make_input("i", 0, 0, 1, 1, 1, "-2147483648", "-2147483648"), "yes", "INT_MIN constant should be accepted.")
+    yield Case("large_constants", "int_min_coef_induction_same", make_input("i", 1, 1, 1, 1, 1, "-2147483648*i", "-2147483648*i"), "yes", "INT_MIN coefficient must be parsed and multiplied without 32-bit overflow.")
+    yield Case("large_constants", "int_min_coef_induction_plus_one_no", make_input("i", 1, 1, 1, 1, 1, "-2147483648*i", "-2147483648*i + 1"), "no", "INT_MIN coefficient product shifted by one byte should be independent for size 1.")
+
+def gen_nonlinear_induction(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "nonlinear_induction", "square_same_expression",
+        make_input("i", -10, 10, 1, 1, 1, "i*i + 3*i + 1", "i*i + 3*i + 1"),
+        "yes",
+        "Repeated induction factor should work at least when both sides are identical."
+    )
+    yield Case(
+        "nonlinear_induction", "square_no_match",
+        make_input("i", 0, 10, 1, 1, 1, "i*i", "i*i + 2*i + 2"),
+        "no",
+        "No pair in 0..10 makes i1^2 equal i2^2+2*i2+2."
+    )
+    yield Case(
+        "nonlinear_induction", "square_different_iterations_yes",
+        make_input("i", 0, 10, 1, 1, 1, "i*i", "i*i + 9"),
+        "yes",
+        "i1=3, i2=0 gives 9."
+    )
+    yield Case(
+        "nonlinear_induction", "square_overlap_near_miss_yes",
+        make_input("i", 0, 10, 1, 4, 4, "i*i", "i*i + 10"),
+        "yes",
+        "Exact difference 10 may be impossible for some pairs, but byte overlap can make it yes."
+    )
+
+
+def gen_mixed_induction_invariant(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "mixed_induction_invariant", "same_unknown_scaled_induction_identity",
+        make_input("i", 0, 10, 1, 1, 1, "x*i + 7", "x*i + 7"),
+        "yes",
+        "A term containing both invariant x and induction i is legal; identical PSFs conflict on the same iteration."
+    )
+    yield Case(
+        "mixed_induction_invariant", "must_not_syntactically_cancel_x_times_i",
+        make_input("i", 0, 1, 1, 1, 1, "x*i", "x*i + 1"),
+        "maybe",
+        "x*i on two operations means x*i1 and x*i2, not the same value; x=1 gives yes, x=0 gives no."
+    )
+    yield Case(
+        "mixed_induction_invariant", "unknown_scaled_reachable_difference_is_yes",
+        make_input("i", 0, 1, 1, 1, 1, "x*i", "x*i + x"),
+        "yes",
+        "For every x, choose i1=1 and i2=0; x*i1 equals x*i2+x, including x=0."
+    )
+    yield Case(
+        "mixed_induction_invariant", "unknown_scaled_unreachable_difference_is_maybe",
+        make_input("i", 0, 1, 1, 1, 1, "x*i", "x*i + 2*x"),
+        "maybe",
+        "x=0 gives conflict, but x=1 would require i1-i2=2 over range {0,1}."
+    )
+    yield Case(
+        "mixed_induction_invariant", "unknown_scaled_square_reachable_is_yes",
+        make_input("i", 0, 2, 1, 1, 1, "x*i*i", "x*i*i + x"),
+        "yes",
+        "For every x, choose i1=1 and i2=0; square difference is 1."
+    )
+    yield Case(
+        "mixed_induction_invariant", "unknown_scaled_square_unreachable_is_maybe",
+        make_input("i", 0, 2, 1, 1, 1, "x*i*i", "x*i*i + 2*x"),
+        "maybe",
+        "x=0 gives conflict, but x=1 would require a square difference of 2, impossible for {0,1,4}."
+    )
+    yield Case(
+        "mixed_induction_invariant", "same_invariant_and_induction_product_with_large_shift",
+        make_input("i", 0, 5, 1, 1, 1, "x*i", "x*i + 7"),
+        "maybe",
+        "x=7 gives conflict with i1=1,i2=0; x=0 gives no conflict."
+    )
+
+
+def gen_invariant_modulo_no(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "invariant_modulo_no", "even_invariants_vs_odd_invariants",
+        make_input("i", 0, 0, 1, 1, 1, "2*x", "2*y + 1"),
+        "no",
+        "2*x is always even and 2*y+1 is always odd; unknown invariants do not automatically imply maybe."
+    )
+    yield Case(
+        "invariant_modulo_no", "even_with_induction_vs_odd",
+        make_input("i", -10, 10, 2, 1, 1, "2*x + 4*i", "2*y + 1"),
+        "no",
+        "The first address is always even; the second is always odd."
+    )
+    yield Case(
+        "invariant_modulo_no", "mod_four_classes_do_not_intersect",
+        make_input("i", 0, 0, 1, 1, 1, "4*x + 2", "4*y"),
+        "no",
+        "Addresses are 2 mod 4 and 0 mod 4 respectively."
+    )
+    yield Case(
+        "invariant_modulo_no", "product_even_vs_odd",
+        make_input("i", 0, 0, 1, 1, 1, "2*x*y", "2*A*B + 1"),
+        "no",
+        "Products multiplied by 2 stay even; adding 1 makes the other side odd."
+    )
+    yield Case(
+        "invariant_modulo_no", "overlap_turns_parity_no_into_maybe",
+        make_input("i", 0, 0, 1, 2, 1, "2*x", "2*y + 1"),
+        "maybe",
+        "For x=y intervals overlap at the odd byte, but for far apart x,y they do not."
+    )
+
+
+def gen_factor_sign_zero(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "factor_sign_zero", "negative_constant_after_multiply",
+        make_input("i", -10, 10, 1, 1, 1, "i*-3", "-3*i"),
+        "yes",
+        "A negative constant can appear as a factor after '*'."
+    )
+    yield Case(
+        "factor_sign_zero", "negative_variable_term",
+        make_input("i", 0, 0, 1, 1, 1, "-x", "-1*x"),
+        "yes",
+        "A unary minus before a variable should be equivalent to multiplying by -1."
+    )
+    yield Case(
+        "factor_sign_zero", "zero_factor_with_unknowns_and_induction",
+        make_input("i", -10, 10, 1, 1, 1, "0*x*y*i + 5", "5"),
+        "yes",
+        "A zero factor kills the whole term even if it contains unknown variables and induction."
+    )
+    yield Case(
+        "factor_sign_zero", "zero_induction_product",
+        make_input("i", -10, 10, 1, 1, 1, "i*0 + 1", "1"),
+        "yes",
+        "Zero factor may appear after the induction variable."
+    )
+    yield Case(
+        "factor_sign_zero", "zero_product_no_overlap",
+        make_input("i", 0, 0, 1, 1, 1, "0*x", "1"),
+        "no",
+        "0*x is exactly 0; with size 1 address 0 and 1 do not overlap."
+    )
+    yield Case(
+        "factor_sign_zero", "negative_commutative_product",
+        make_input("i", 0, 0, 1, 1, 1, "-1*x*y", "-y*x"),
+        "yes",
+        "Sign and commutative product normalization should work together."
+    )
+
+
+def gen_many_invariants(_: random.Random, __: int) -> Iterator[Case]:
+    all_vars = [ch for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" if ch != "i"]
+    vars50 = all_vars[:50]
+    sum50 = " + ".join(vars50)
+    rev_sum50 = " + ".join(reversed(vars50))
+    product50 = "*".join(vars50)
+
+    yield Case(
+        "many_invariants", "exactly_50_distinct_invariants_sum_cancels",
+        make_input("i", 0, 0, 1, 1, 1, sum50, rev_sum50),
+        "yes",
+        "The task allows up to 50 invariant variables; all of them should be recognized and matched."
+    )
+    yield Case(
+        "many_invariants", "exactly_50_distinct_invariants_sum_plus_one_no",
+        make_input("i", 0, 0, 1, 1, 1, sum50, rev_sum50 + " + 1"),
+        "no",
+        "After all 50 invariants cancel, the addresses differ by one byte."
+    )
+    yield Case(
+        "many_invariants", "exactly_50_distinct_invariants_sum_vs_zero_maybe",
+        make_input("i", 0, 0, 1, 1, 1, sum50, "0"),
+        "maybe",
+        "All invariants may sum to 0, but may also be far from 0."
+    )
+    yield Case(
+        "many_invariants", "one_term_with_50_invariant_factors_same",
+        make_input("i", 0, 0, 1, 1, 1, product50, product50),
+        "yes",
+        "A single term may contain many invariant factors; this is the max-factor shape without induction."
+    )
+    yield Case(
+        "many_invariants", "one_term_with_50_invariant_factors_plus_one_no",
+        make_input("i", 0, 0, 1, 1, 1, product50, product50 + " + 1"),
+        "no",
+        "The huge product cancels exactly; remaining difference is one byte."
+    )
+
+
+
+
+def gen_size_boundaries(_: random.Random, __: int) -> Iterator[Case]:
+    max_i32 = 2147483647
+    yield Case(
+        "size_boundaries", "max_size_first_last_byte_overlap",
+        make_input("i", 0, 0, 1, max_i32, 1, "0", str(max_i32 - 1)),
+        "yes",
+        "First interval [0..INT_MAX-1] overlaps with second address at the last byte."
+    )
+    yield Case(
+        "size_boundaries", "max_size_first_adjacent_no_overlap",
+        make_input("i", 0, 0, 1, max_i32, 1, "0", str(max_i32)),
+        "no",
+        "Second address starts immediately after the huge first interval."
+    )
+    yield Case(
+        "size_boundaries", "max_size_second_last_byte_overlap",
+        make_input("i", 0, 0, 1, 1, max_i32, str(max_i32 - 1), "0"),
+        "yes",
+        "First address touches the last byte of the huge second interval."
+    )
+    yield Case(
+        "size_boundaries", "max_size_second_adjacent_no_overlap",
+        make_input("i", 0, 0, 1, 1, max_i32, str(max_i32), "0"),
+        "no",
+        "First address starts immediately after the huge second interval."
+    )
+    yield Case(
+        "size_boundaries", "both_max_size_boundary_overlap",
+        make_input("i", 0, 0, 1, max_i32, max_i32, "0", str(max_i32 - 1)),
+        "yes",
+        "Two huge ranges overlap at one boundary byte."
+    )
+    yield Case(
+        "size_boundaries", "both_max_size_adjacent_no_overlap",
+        make_input("i", 0, 0, 1, max_i32, max_i32, "0", str(max_i32)),
+        "no",
+        "Two huge ranges are adjacent but non-overlapping."
+    )
+
+
+def gen_long_whitespace(_: random.Random, __: int) -> Iterator[Case]:
+    spaces = " " * 5000
+    yield Case(
+        "long_whitespace", "very_long_spaces_between_tokens",
+        make_input("i", 0, 10, 1, 1, 1,
+                   f"A{spaces}+{spaces}8{spaces}*{spaces}i",
+                   f"A{spaces}+{spaces}8{spaces}*{spaces}i"),
+        "yes",
+        "The statement allows arbitrary many spaces between terms/factors; this catches scanf-token and small-buffer parsers."
+    )
+
+
+def gen_complex_cancellation(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "complex_cancellation", "mixed_induction_term_cancels_inside_one_psf",
+        make_input("i", 0, 10, 1, 1, 1,
+                   "x*i + x - x*i",
+                   "x"),
+        "yes",
+        "x*i and -x*i are in the same operation evaluation and must cancel before cross-iteration reasoning."
+    )
+    yield Case(
+        "complex_cancellation", "commutative_repeated_product_combines",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "x*x*y + x*y*x",
+                   "2*x*x*y"),
+        "yes",
+        "Products are commutative and repeated variables represent powers; x*x*y + x*y*x = 2*x*x*y."
+    )
+    yield Case(
+        "complex_cancellation", "split_unknown_scaled_induction",
+        make_input("i", 0, 2, 1, 1, 1,
+                   "x*i + x*i",
+                   "2*x*i"),
+        "yes",
+        "Within each operation, split products with the same induction value are algebraically identical."
+    )
+    yield Case(
+        "complex_cancellation", "large_cancellation_to_constant_no",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "2147483647*x - 2147483646*x - x + 5",
+                   "6"),
+        "no",
+        "The invariant part cancels to zero; addresses are exactly 5 and 6 with size 1."
+    )
+    yield Case(
+        "complex_cancellation", "same_monomial_many_orders_and_signs",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "x*y*z - z*x*y + A*B - B*A + 9",
+                   "9"),
+        "yes",
+        "Canonicalization must include factor sorting/multiset matching across several invariant products."
+    )
+
+
+def gen_mixed_modulo_no(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "mixed_modulo_no", "even_unknown_scaled_induction_vs_odd_shift",
+        make_input("i", 0, 1, 1, 1, 1,
+                   "2*x*i",
+                   "2*x*i + 1"),
+        "no",
+        "2*x*i1 - 2*x*i2 is always even; it cannot equal 1 for size-1 accesses."
+    )
+    yield Case(
+        "mixed_modulo_no", "even_mixed_polynomial_vs_odd_mixed_polynomial",
+        make_input("i", -5, 5, 1, 1, 1,
+                   "2*x*i + 2*y*i*i + 2*A*B",
+                   "2*c*i + 2*B*A + 1"),
+        "no",
+        "Both induction-dependent and invariant-only parts remain even on the left-minus-right equality check."
+    )
+    yield Case(
+        "mixed_modulo_no", "size_overlap_turns_even_odd_no_into_yes",
+        make_input("i", 0, 1, 1, 2, 1,
+                   "2*x*i",
+                   "2*x*i + 1"),
+        "yes",
+        "For the same iteration, the first 2-byte access covers address 2*x*i+1 for every x and i."
+    )
+    yield Case(
+        "mixed_modulo_no", "mod_four_mixed_no",
+        make_input("i", 0, 3, 1, 1, 1,
+                   "4*x*i + 4*y + 2",
+                   "4*A*i + 4*B"),
+        "no",
+        "One side is always 2 mod 4 and the other is always 0 mod 4."
+    )
+
+
+def gen_interval_modulo_boundaries(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "interval_modulo_boundaries", "mod_four_no_with_unit_sizes",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "4*x",
+                   "4*y + 2"),
+        "no",
+        "With unit accesses, a 2 mod 4 difference can never be zero."
+    )
+    yield Case(
+        "interval_modulo_boundaries", "same_addresses_mod_four_becomes_maybe_due_to_size1",
+        make_input("i", 0, 0, 1, 3, 1,
+                   "4*x",
+                   "4*y + 2"),
+        "maybe",
+        "x=y gives byte-range overlap, but x far from y gives no overlap."
+    )
+    yield Case(
+        "interval_modulo_boundaries", "same_addresses_mod_four_becomes_maybe_due_to_size2",
+        make_input("i", 0, 0, 1, 1, 3,
+                   "4*x + 2",
+                   "4*y"),
+        "maybe",
+        "y=x gives overlap through the second 3-byte access, but far apart variables do not overlap."
+    )
+    yield Case(
+        "interval_modulo_boundaries", "boundary_minus_one_no",
+        make_input("i", 0, 0, 1, 4, 4,
+                   "0",
+                   "4"),
+        "no",
+        "[0..3] and [4..7] are adjacent; catches <= vs < interval bugs."
+    )
+    yield Case(
+        "interval_modulo_boundaries", "boundary_exact_yes",
+        make_input("i", 0, 0, 1, 4, 4,
+                   "0",
+                   "3"),
+        "yes",
+        "[0..3] and [3..6] overlap at exactly one byte."
+    )
+
+
+def gen_stress(_: random.Random, __: int) -> Iterator[Case]:
+    # 100 terms, each with many factors. Same on both sides => definitely yes.
+    many_terms: List[str] = []
+    vars_cycle = ["x", "y", "A", "B", "c"]
+    for t in range(100):
+        factors = [str((t % 7) + 1)]
+        # 50 factors total: 1 numeric + 49 variables.
+        for j in range(49):
+            factors.append(vars_cycle[(t + j) % len(vars_cycle)])
+        many_terms.append("*".join(factors))
+    big_psf = " + ".join(many_terms)
+    yield Case(
+        "stress", "max_terms_max_factors_same_expression",
+        make_input("i", 0, 1, 1, 1, 1, big_psf, big_psf),
+        "yes",
+        "Near-max PSF shape: 100 terms and 50 factors per term; same expression must conflict."
+    )
+
+    # Many constant terms with known difference.
+    left_terms = ["1" for _ in range(100)]
+    right_terms = ["1" for _ in range(99)] + ["2"]
+    yield Case(
+        "stress", "many_constant_terms_no",
+        make_input("i", 0, 0, 1, 1, 1, " + ".join(left_terms), " + ".join(right_terms)),
+        "no",
+        "100 vs 101 with size 1: catches bad constant folding over many terms."
+    )
+
+    # Many terms that cancel to the induction variable.
+    cancel_terms = []
+    for n in range(1, 51):
+        cancel_terms.append(f"{n}*x")
+        cancel_terms.append(f"-{n}*x")
+    yield Case(
+        "stress", "many_invariant_terms_cancel_to_induction",
+        make_input("i", 7, 7, 1, 1, 1, " + ".join(cancel_terms + ["i"]), "7"),
+        "yes",
+        "Many invariant terms cancel; solution should not return maybe or overflow temporary structures."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Random exact-oracle and metamorphic generators
+# ---------------------------------------------------------------------------
+
+def random_loop(rng: random.Random, allow_negative_step: bool = True) -> Tuple[int, int, int]:
+    if allow_negative_step and rng.random() < 0.25:
+        right = rng.randint(-100, 100)
+        left = rng.randint(right, 100)
+        step = -rng.randint(1, 12)
+        return left, right, step
+    left = rng.randint(-100, 100)
+    right = rng.randint(left, 100)
+    step = rng.randint(1, 12)
+    if rng.random() < 0.08:
+        right = left
+    return left, right, step
+
+
+def random_induction_expr(rng: random.Random, var: str, max_terms: int = 5) -> Expr:
+    terms: List[Tuple[Factor, ...]] = []
+    term_count = rng.randint(1, max_terms)
+    for _ in range(term_count):
+        kind = rng.choice(["const", "linear", "linear", "square", "cube"])
+        coef = rng.randint(-12, 12)
+        if coef == 0:
+            coef = rng.choice([-1, 1])
+        if kind == "const":
+            terms.append((rng.randint(-80, 80),))
+        elif kind == "linear":
+            terms.append((coef, var))
+        elif kind == "square":
+            terms.append((coef, var, var))
+        else:
+            # Keep cubic coefficients small enough for readable numbers.
+            terms.append((rng.choice([-2, -1, 1, 2]), var, var, var))
+    return Expr(tuple(terms))
+
+
+def random_invariant_expr(rng: random.Random, exclude: str, max_terms: int = 4) -> Expr:
+    names = [v for v in list("xyzabcABCQpq") if v != exclude]
+    terms: List[Tuple[Factor, ...]] = []
+    for _ in range(rng.randint(1, max_terms)):
+        degree = rng.randint(1, 4)
+        coef = rng.randint(-5, 5)
+        if coef == 0:
+            coef = rng.choice([-1, 1])
+        factors: List[Factor] = [coef]
+        for _ in range(degree):
+            factors.append(rng.choice(names))
+        terms.append(tuple(factors))
+    return Expr(tuple(terms))
+
+
+def small_assignment_space(variables: Sequence[str], radius: int) -> Iterator[Assignment]:
+    variables = list(variables)
+    values = list(range(-radius, radius + 1))
+    if not variables:
+        yield {}
+        return
+
+    def rec(index: int, current: Assignment) -> Iterator[Assignment]:
+        if index == len(variables):
+            yield dict(current)
+            return
+        name = variables[index]
+        for value in values:
+            current[name] = value
+            yield from rec(index + 1, current)
+        current.pop(name, None)
+
+    yield from rec(0, {})
+
+
+def has_conflict_for_assignment(left: int, right: int, step: int,
+                                size1: int, size2: int,
+                                induction_var: str,
+                                psf1: Expr, psf2: Expr,
+                                assignment: Assignment) -> bool:
+    return exact_expr_expected(left, right, step, size1, size2,
+                               induction_var, psf1, psf2,
+                               fixed_assignment=assignment) == "yes"
+
+
+def classify_small_world(left: int, right: int, step: int,
+                         size1: int, size2: int,
+                         induction_var: str,
+                         psf1: Expr, psf2: Expr,
+                         invariant_variables: Sequence[str],
+                         radius: int) -> Tuple[bool, bool, Optional[Assignment], Optional[Assignment]]:
+    saw_yes = False
+    saw_no = False
+    yes_assignment: Optional[Assignment] = None
+    no_assignment: Optional[Assignment] = None
+    for assignment in small_assignment_space(invariant_variables, radius):
+        conflict = has_conflict_for_assignment(left, right, step, size1, size2,
+                                               induction_var, psf1, psf2, assignment)
+        if conflict:
+            saw_yes = True
+            if yes_assignment is None:
+                yes_assignment = dict(assignment)
+        else:
+            saw_no = True
+            if no_assignment is None:
+                no_assignment = dict(assignment)
+        if saw_yes and saw_no:
+            break
+    return saw_yes, saw_no, yes_assignment, no_assignment
+
+
+def random_small_mixed_expr(rng: random.Random, induction_var: str,
+                            invariant_names: Sequence[str], max_terms: int = 4) -> Expr:
+    terms: List[Tuple[Factor, ...]] = []
+    for _ in range(rng.randint(1, max_terms)):
+        coef = rng.randint(-4, 4)
+        if coef == 0:
+            coef = rng.choice([-1, 1])
+        factors: List[Factor] = [coef]
+        shape = rng.choice([
+            "const", "i", "i2", "x", "xy", "xi", "xii", "xyi", "x2", "x2i"
+        ])
+        if shape == "const":
+            factors = [rng.randint(-6, 6)]
+        elif shape == "i":
+            factors.append(induction_var)
+        elif shape == "i2":
+            factors.extend([induction_var, induction_var])
+        elif shape == "x":
+            factors.append(rng.choice(invariant_names))
+        elif shape == "xy":
+            factors.extend([rng.choice(invariant_names), rng.choice(invariant_names)])
+        elif shape == "xi":
+            factors.extend([rng.choice(invariant_names), induction_var])
+        elif shape == "xii":
+            factors.extend([rng.choice(invariant_names), induction_var, induction_var])
+        elif shape == "xyi":
+            factors.extend([rng.choice(invariant_names), rng.choice(invariant_names), induction_var])
+        elif shape == "x2":
+            v = rng.choice(invariant_names)
+            factors.extend([v, v])
+        elif shape == "x2i":
+            v = rng.choice(invariant_names)
+            factors.extend([v, v, induction_var])
+        terms.append(tuple(factors))
+    return Expr(tuple(terms))
+
+
+def gen_exhaustive_affine_small(rng: random.Random, count: int) -> Iterator[Case]:
+    loops = [
+        (-3, 3, 1), (-3, 3, 2), (-3, 3, 3),
+        (3, -3, -1), (3, -3, -2), (0, 0, 1),
+        (-2, 5, 2), (5, -2, -3), (-100, 100, 25),
+    ]
+    constants = list(range(-5, 6))
+    coefs = list(range(-6, 7))
+    produced = 0
+    attempts = 0
+    # Randomized exhaustive-style sweep over a compact complete domain. It is
+    # intentionally systematic in value ranges but capped by count for speed.
+    while produced < count and attempts < count * 30:
+        attempts += 1
+        left, right, step = rng.choice(loops)
+        size1 = rng.randint(1, 6)
+        size2 = rng.randint(1, 6)
+        c1 = rng.choice(constants)
+        c2 = rng.choice(constants)
+        k1 = rng.choice(coefs)
+        k2 = rng.choice(coefs)
+        psf1 = affine_expr("i", c1, k1)
+        psf2 = affine_expr("i", c2, k2)
+        expected = exact_expr_expected(left, right, step, size1, size2, "i", psf1, psf2)
+        produced += 1
+        yield Case(
+            "exhaustive_affine_small", f"affine_small_{produced:05d}",
+            make_input("i", left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            expected,
+            "Systematic small-domain affine case with exact pair-of-iterations oracle."
+        )
+
+
+def gen_exhaustive_polynomial_small(rng: random.Random, count: int) -> Iterator[Case]:
+    loops = [(-3, 3, 1), (-3, 3, 2), (3, -3, -1), (0, 4, 1), (-4, 0, 1), (0, 0, 1)]
+    produced = 0
+    while produced < count:
+        left, right, step = rng.choice(loops)
+        size1 = rng.randint(1, 5)
+        size2 = rng.randint(1, 5)
+        # Dense polynomial in i up to degree 4 with small coefficients.
+        def poly() -> Expr:
+            terms: List[Tuple[Factor, ...]] = []
+            for degree in range(0, 5):
+                coef = rng.randint(-3, 3)
+                if coef == 0:
+                    continue
+                if degree == 0:
+                    terms.append((coef,))
+                else:
+                    terms.append(tuple([coef] + ["i"] * degree))
+            if not terms:
+                terms.append((0,))
+            return Expr(tuple(terms))
+        psf1 = poly()
+        psf2 = poly()
+        expected = exact_expr_expected(left, right, step, size1, size2, "i", psf1, psf2)
+        produced += 1
+        yield Case(
+            "exhaustive_polynomial_small", f"poly_small_{produced:05d}",
+            make_input("i", left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            expected,
+            "Small polynomial induction-only case with exact exhaustive oracle over all iteration pairs."
+        )
+
+
+def gen_small_world_invariant_maybe(rng: random.Random, count: int) -> Iterator[Case]:
+    produced = 0
+    attempts = 0
+    invariant_names = ["x", "y", "A"]
+    while produced < count and attempts < count * 250:
+        attempts += 1
+        var = "i"
+        left, right, step = rng.choice([(-2, 2, 1), (0, 2, 1), (0, 3, 1), (-3, 3, 2)])
+        size1 = rng.randint(1, 3)
+        size2 = rng.randint(1, 3)
+        psf1 = random_small_mixed_expr(rng, var, invariant_names, max_terms=4)
+        psf2 = random_small_mixed_expr(rng, var, invariant_names, max_terms=4)
+        used_vars = sorted((psf1.variables() | psf2.variables()) - {var})
+        if not used_vars or len(used_vars) > 3:
+            continue
+        saw_yes, saw_no, yes_asg, no_asg = classify_small_world(
+            left, right, step, size1, size2, var, psf1, psf2, used_vars, radius=2
+        )
+        if not (saw_yes and saw_no):
+            continue
+        produced += 1
+        yield Case(
+            "small_world_invariant_maybe", f"small_maybe_{produced:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            "maybe",
+            f"Finite search found both outcomes: yes assignment {yes_asg}, no assignment {no_asg}; both are valid int32 witnesses."
+        )
+
+
+def gen_random_modular_no(rng: random.Random, count: int) -> Iterator[Case]:
+    vars_pool = ["x", "y", "A", "B", "c"]
+    produced = 0
+    while produced < count:
+        var = "i"
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        modulus = rng.choice([2, 3, 4, 5, 6, 8])
+        r1 = rng.randrange(modulus)
+        r2 = rng.randrange(modulus)
+        if r1 == r2:
+            r2 = (r2 + 1) % modulus
+
+        def multiple_of_mod_expr(max_terms: int) -> Expr:
+            terms: List[Tuple[Factor, ...]] = []
+            for _ in range(rng.randint(1, max_terms)):
+                coef = modulus * rng.randint(-4, 4)
+                if coef == 0:
+                    coef = modulus
+                factors: List[Factor] = [coef]
+                shape = rng.choice(["x", "xi", "xy", "i", "i2", "const"])
+                if shape == "x":
+                    factors.append(rng.choice(vars_pool))
+                elif shape == "xi":
+                    factors.extend([rng.choice(vars_pool), var])
+                elif shape == "xy":
+                    factors.extend([rng.choice(vars_pool), rng.choice(vars_pool)])
+                elif shape == "i":
+                    factors.append(var)
+                elif shape == "i2":
+                    factors.extend([var, var])
+                elif shape == "const":
+                    factors = [coef]
+                terms.append(tuple(factors))
+            return Expr(tuple(terms))
+
+        psf1 = multiple_of_mod_expr(4) + const_expr(r1)
+        psf2 = multiple_of_mod_expr(4) + const_expr(r2)
+        produced += 1
+        yield Case(
+            "random_modular_no", f"modular_no_{produced:05d}",
+            make_input(var, left, right, step, 1, 1,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            "no",
+            f"All variable-dependent terms are multiples of {modulus}, but residues {r1} and {r2} differ; unit-size equality is impossible."
+        )
+
+
+def gen_random_exact(rng: random.Random, count: int) -> Iterator[Case]:
+    for idx in range(count):
+        var = rng.choice(list("ijkmnI"))
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        size1 = rng.randint(1, 16)
+        size2 = rng.randint(1, 16)
+        psf1 = random_induction_expr(rng, var, max_terms=5)
+        psf2 = random_induction_expr(rng, var, max_terms=5)
+        expected = exact_expr_expected(left, right, step, size1, size2, var, psf1, psf2)
+        yield Case(
+            "random_exact", f"exact_{idx:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            expected,
+            "Random invariant-free PSFs, including nonlinear induction terms; expected by exhaustive pair oracle."
+        )
+
+
+def gen_random_linear_dense(rng: random.Random, count: int) -> Iterator[Case]:
+    for idx in range(count):
+        var = rng.choice(list("ijkmn"))
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        size1 = rng.randint(1, 24)
+        size2 = rng.randint(1, 24)
+        c1 = rng.randint(-200, 200)
+        c2 = rng.randint(-200, 200)
+        k1 = rng.randint(-30, 30)
+        k2 = rng.randint(-30, 30)
+        psf1 = affine_expr(var, c1, k1)
+        psf2 = affine_expr(var, c2, k2)
+        expected = exact_expr_expected(left, right, step, size1, size2, var, psf1, psf2)
+        yield Case(
+            "random_linear_dense", f"linear_{idx:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            expected,
+            "Random affine invariant-free case; catches step/gcd/overlap mistakes."
+        )
+
+
+def gen_random_common_invariant(rng: random.Random, count: int) -> Iterator[Case]:
+    for idx in range(count):
+        var = rng.choice(list("ijk"))
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        size1 = rng.randint(1, 12)
+        size2 = rng.randint(1, 12)
+        core1 = random_induction_expr(rng, var, max_terms=4)
+        core2 = random_induction_expr(rng, var, max_terms=4)
+        common = random_invariant_expr(rng, exclude=var, max_terms=5)
+        psf1 = common + core1
+        psf2 = common + core2
+        expected = exact_expr_expected(left, right, step, size1, size2, var, core1, core2)
+        yield Case(
+            "random_common_invariant", f"common_{idx:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            expected,
+            "Unknown invariant polynomial is identical on both sides and must cancel before exact induction analysis."
+        )
+
+
+def gen_random_equivalent(rng: random.Random, count: int) -> Iterator[Case]:
+    for idx in range(count):
+        var = rng.choice(list("ijk"))
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        size1 = rng.randint(1, 8)
+        size2 = rng.randint(1, 8)
+        base = random_induction_expr(rng, var, max_terms=3) + random_invariant_expr(rng, exclude=var, max_terms=3)
+        # Add terms that are algebraically zero, but not syntactically trivial.
+        zero_noise = Expr(((1, "x"), (-1, "x"), (2, "y", "z"), (-2, "z", "y")))
+        psf1 = base + zero_noise
+        psf2 = base
+        yield Case(
+            "random_equivalent", f"equiv_{idx:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            "yes",
+            "Algebraically equivalent PSFs with invariant cancellation and product commutativity must conflict on same iteration."
+        )
+
+
+def gen_random_maybe(rng: random.Random, count: int) -> Iterator[Case]:
+    # Constructive maybe: with unknown u=0 there is a conflict, with u=1_000_000
+    # and small core coefficients there is no conflict.
+    for idx in range(count):
+        var = rng.choice(list("ijk"))
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        size1 = rng.randint(1, 8)
+        size2 = rng.randint(1, 8)
+        c = rng.randint(-50, 50)
+        k = rng.randint(-5, 5)
+        core = affine_expr(var, c, k)
+        common = random_invariant_expr(rng, exclude=var, max_terms=2)
+        unknown = rng.choice(["u", "Q", "z"])
+        psf1 = common + core
+        psf2 = common + core + expr((1, unknown))
+        yield Case(
+            "random_maybe", f"maybe_{idx:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            "maybe",
+            "Constructive maybe: unknown=0 gives yes; unknown=1000000 gives no for these small loop bounds/coefs."
+        )
+
+
+def gen_random_near_overlap(rng: random.Random, count: int) -> Iterator[Case]:
+    # Target exact boundary values around [1-size1, size2-1].
+    for idx in range(count):
+        var = "i"
+        left, right, step = random_loop(rng, allow_negative_step=True)
+        size1 = rng.randint(1, 32)
+        size2 = rng.randint(1, 32)
+        values = iter_values(left, right, step)
+        if not values:
+            continue
+        v1 = rng.choice(values)
+        v2 = rng.choice(values)
+        k1 = rng.randint(-10, 10) or 1
+        k2 = rng.randint(-10, 10) or -1
+        base_diff = k1 * v1 - k2 * v2
+        boundary = rng.choice([1 - size1 - 1, 1 - size1, size2 - 1, size2])
+        # Need c1-c2 + base_diff = boundary. Let c2=0.
+        c1 = boundary - base_diff
+        psf1 = affine_expr(var, c1, k1)
+        psf2 = affine_expr(var, 0, k2)
+        expected = exact_expr_expected(left, right, step, size1, size2, var, psf1, psf2)
+        yield Case(
+            "random_near_overlap", f"near_{idx:05d}",
+            make_input(var, left, right, step, size1, size2,
+                       psf1.render(rng, "mixed"), psf2.render(rng, "mixed")),
+            expected,
+            "Random case aimed at exact overlap interval boundaries."
+        )
+
+
+def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "risky_contract", "zero_step_single_value",
+        make_input("i", 7, 7, 0, 1, 1, "i", "7"),
+        "yes",
+        "Robustness only: avoid division by zero / infinite loop on step=0."
+    )
+    yield Case(
+        "risky_contract", "wrong_direction_empty_loop",
+        make_input("i", 10, 0, 1, 1, 1, "i", "i"),
+        "no",
+        "Robustness only: positive step with left>right can be treated as no iterations."
+    )
+
+
+
+Generator = Callable[[random.Random, int], Iterator[Case]]
+
+FIXED_GENERATORS: List[Generator] = [
+    gen_official_examples,
+    gen_overlap,
+    gen_two_iteration,
+    gen_step_modulo,
+    gen_parser,
+    gen_normalization,
+    gen_maybe,
+    gen_case_sensitivity,
+    gen_loop_edges,
+    gen_large_constants,
+    gen_nonlinear_induction,
+    gen_mixed_induction_invariant,
+    gen_invariant_modulo_no,
+    gen_factor_sign_zero,
+    gen_many_invariants,
+    gen_size_boundaries,
+    gen_long_whitespace,
+    gen_complex_cancellation,
+    gen_mixed_modulo_no,
+    gen_interval_modulo_boundaries,
+    gen_stress,
+]
+
+RANDOM_GENERATORS: List[Generator] = [
+    gen_exhaustive_affine_small,
+    gen_exhaustive_polynomial_small,
+    gen_small_world_invariant_maybe,
+    gen_random_modular_no,
+    gen_random_exact,
+    gen_random_linear_dense,
+    gen_random_common_invariant,
+    gen_random_equivalent,
+    gen_random_maybe,
+    gen_random_near_overlap,
+]
+
+RISKY_GENERATORS: List[Generator] = [gen_risky_contract]
+
+PROFILE_RANDOM_COUNTS = {
+    "smoke": 20,
+    "standard": 120,
+    "deep": 600,
+    "brutal": 2000,
+}
+
+
+def collect_cases(seed: int, random_count: int, include_risky: bool) -> List[Case]:
+    rng = random.Random(seed)
+    cases: List[Case] = []
+    for generator in FIXED_GENERATORS:
+        cases.extend(list(generator(rng, random_count)))
+    for generator in RANDOM_GENERATORS:
+        cases.extend(list(generator(rng, random_count)))
+    if include_risky:
+        for generator in RISKY_GENERATORS:
+            cases.extend(list(generator(rng, random_count)))
+    return cases
+
+
+def run_solution(executable: str, case: Case, timeout: float,
+                 allow_stderr: bool) -> Tuple[bool, str, str, Optional[int], str]:
+    try:
+        completed = subprocess.run(
+            [executable],
+            input=case.input_text,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as ex:
+        return False, ex.stdout or "", ex.stderr or "", None, "timeout"
+
+    stdout = completed.stdout
+    stderr = completed.stderr
+    actual = stdout.strip()
+
+    if completed.returncode != 0:
+        return False, stdout, stderr, completed.returncode, "nonzero return code"
+    if not allow_stderr and stderr:
+        return False, stdout, stderr, completed.returncode, "stderr is not empty"
+    if actual != case.expected:
+        return False, stdout, stderr, completed.returncode, "wrong answer"
+
+    # Reject extra tokens. Trailing whitespace is fine, but stdout must be exactly
+    # one answer word after stripping.
+    if actual not in {"yes", "no", "maybe"}:
+        return False, stdout, stderr, completed.returncode, "invalid stdout token"
+    return True, stdout, stderr, completed.returncode, "ok"
+
+
+def dump_cases(cases: Sequence[Case], dump_dir: Path) -> None:
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    for index, case in enumerate(cases, 1):
+        safe_kind = case.kind.replace("/", "_")
+        safe_name = case.name.replace("/", "_")
+        stem = f"{index:05d}_{safe_kind}_{safe_name}"
+        (dump_dir / f"{stem}.in").write_text(case.input_text, encoding="utf-8")
+        (dump_dir / f"{stem}.ans").write_text(case.expected + "\n", encoding="utf-8")
+        (dump_dir / f"{stem}.reason.txt").write_text(case.reason + "\n", encoding="utf-8")
+
+
+def print_case_debug(case: Case, stdout: str, stderr: str,
+                     returncode: Optional[int], fail_reason: str) -> None:
+    print("-" * 96)
+    print(f"FAILED: [{case.kind}] {case.name}")
+    print(f"Failure: {fail_reason}")
+    print(f"Reason: {case.reason}")
+    print(f"Expected: {case.expected!r}")
+    if returncode is None:
+        print("Actual: TIMEOUT")
+    else:
+        print(f"Return code: {returncode}")
+        print(f"Stdout raw: {stdout!r}")
+        if stderr:
+            print(f"Stderr raw: {stderr!r}")
+    print("Input:")
+    print(case.input_text, end="" if case.input_text.endswith("\n") else "\n")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Total PS-form task test harness")
+    parser.add_argument("executable", nargs="?", help="Path to the compiled solution executable")
+    parser.add_argument("--seed", type=int, default=1, help="Random seed")
+    parser.add_argument("--profile", choices=sorted(PROFILE_RANDOM_COUNTS), default="standard",
+                        help="Predefined random test volume")
+    parser.add_argument("--random-count", type=int, default=None,
+                        help="Override number of cases per random generator")
+    parser.add_argument("--timeout", type=float, default=1.0, help="Timeout per test in seconds")
+    parser.add_argument("--only", default="",
+                        help="Comma-separated generator kinds to run, e.g. overlap,parser,random_exact")
+    parser.add_argument("--dump-dir", type=Path, default=None,
+                        help="Optional directory where .in/.ans/.reason.txt files will be written")
+    parser.add_argument("--stop-on-fail", action="store_true", help="Stop after first failed test")
+    parser.add_argument("--include-risky", action="store_true",
+                        help="Include robustness tests that may be outside the official input contract")
+    parser.add_argument("--allow-stderr", action="store_true",
+                        help="Do not fail if the program writes to stderr")
+    parser.add_argument("--shuffle", action="store_true",
+                        help="Shuffle test execution order after generation")
+    parser.add_argument("--list-generators", action="store_true", help="List available generator kinds and exit")
+    args = parser.parse_args(argv)
+
+    random_count = args.random_count if args.random_count is not None else PROFILE_RANDOM_COUNTS[args.profile]
+    cases = collect_cases(args.seed, random_count, args.include_risky)
+
+    available_kinds = sorted({case.kind for case in cases})
+    if args.list_generators:
+        print("Available generator kinds:")
+        for kind in available_kinds:
+            print(f"  {kind}")
+        return 0
+
+    if args.only:
+        selected = {part.strip() for part in args.only.split(",") if part.strip()}
+        unknown = selected - set(available_kinds)
+        if unknown:
+            print(f"Unknown generator kind(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+            print(f"Available: {', '.join(available_kinds)}", file=sys.stderr)
+            return 2
+        cases = [case for case in cases if case.kind in selected]
+
+    if args.shuffle:
+        rng = random.Random(args.seed ^ 0xBAD5EED)
+        rng.shuffle(cases)
+
+    if args.dump_dir is not None:
+        dump_cases(cases, args.dump_dir)
+        print(f"Dumped {len(cases)} cases to {args.dump_dir}")
+
+    if not args.executable:
+        print("No executable was provided; generation/dump completed only.")
+        return 0
+
+    if not os.path.exists(args.executable):
+        print(f"Executable not found: {args.executable}", file=sys.stderr)
+        return 2
+
+    total = len(cases)
+    failed = 0
+    by_kind_total: Dict[str, int] = {}
+    by_kind_failed: Dict[str, int] = {}
+
+    for index, case in enumerate(cases, 1):
+        by_kind_total[case.kind] = by_kind_total.get(case.kind, 0) + 1
+        ok, stdout, stderr, returncode, fail_reason = run_solution(
+            args.executable, case, args.timeout, args.allow_stderr
+        )
+        if not ok:
+            failed += 1
+            by_kind_failed[case.kind] = by_kind_failed.get(case.kind, 0) + 1
+            print_case_debug(case, stdout, stderr, returncode, fail_reason)
+            if args.stop_on_fail:
+                print(f"Stopped after first failure at case #{index}/{total}.")
+                break
+
+    executed = sum(by_kind_total.values())
+    print("=" * 96)
+    print(f"Profile: {args.profile}, random_count_per_generator: {random_count}, seed: {args.seed}")
+    print(f"Total: {executed}, passed: {executed - failed}, failed: {failed}")
+    print("By generator:")
+    for kind in sorted(by_kind_total):
+        f = by_kind_failed.get(kind, 0)
+        print(f"  {kind:28s} {by_kind_total[kind] - f:5d}/{by_kind_total[kind]:5d} passed")
+
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
