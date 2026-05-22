@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 4.0)
 
-project(LLVM C)
+project(ps_form_analyzer C)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -33,7 +33,7 @@ if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
                 -fsanitize=address,undefined
                 >
         )
-    else()
+    else ()
         target_compile_options(LLVM PRIVATE
                 $<$<CONFIG:Debug>:
                 -g
@@ -41,7 +41,7 @@ if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
                 -fno-omit-frame-pointer
                 >
         )
-    endif()
+    endif ()
 
     # Release: скорость.
     target_compile_options(LLVM PRIVATE
@@ -57,9 +57,9 @@ if (CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
                 -march=native
                 >
         )
-    endif()
+    endif ()
 
-endif()
+endif ()
 
 # LTO / IPO только для Release.
 if (ENABLE_LTO)
@@ -68,5 +68,5 @@ if (ENABLE_LTO)
 
     if (ipo_supported)
         set_property(TARGET LLVM PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-    endif()
-endif()
+    endif ()
+endif ()

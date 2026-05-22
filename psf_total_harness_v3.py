@@ -36,8 +36,10 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
@@ -65,7 +67,7 @@ class Expr:
         return Expr(self.terms + other.terms)
 
     def neg(self) -> "Expr":
-        return Expr(tuple(((-1,),) + () if False else tuple([-1, *term]) for term in self.terms))
+        return Expr(tuple(tuple([-1, *term]) for term in self.terms))
 
     def eval(self, assignment: Assignment) -> int:
         total = 0
@@ -889,7 +891,7 @@ def gen_stress(_: random.Random, __: int) -> Iterator[Case]:
 
     # Many terms that cancel to the induction variable.
     cancel_terms = []
-    for n in range(1, 51):
+    for n in range(1, 50):
         cancel_terms.append(f"{n}*x")
         cancel_terms.append(f"-{n}*x")
     yield Case(
@@ -1341,6 +1343,261 @@ def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Contract validation and TL/performance generators
+# ---------------------------------------------------------------------------
+
+INT32_MIN = -2147483648
+INT32_MAX = 2147483647
+MAX_TERMS = 100
+MAX_FACTORS_PER_TERM = 50
+MAX_INVARIANTS = 50
+
+
+def is_int32(value: int) -> bool:
+    return INT32_MIN <= value <= INT32_MAX
+
+
+def split_psf_terms_for_validation(text: str) -> List[str]:
+    """Best-effort splitter for generated PSF contract validation.
+
+    It intentionally accepts more than the strict statement grammar because some
+    robustness generators use forms such as '+ -3*i'. The validator is meant to
+    catch accidental out-of-contract generated tests, not to be a second parser
+    for contestants' programs.
+    """
+    terms: List[str] = []
+    current: List[str] = []
+    current_has_non_space = False
+    prev_non_space = ""
+
+    for ch in text:
+        is_binary_delim = (
+                ch in "+-"
+                and current_has_non_space
+                and prev_non_space != "*"
+                and "".join(current).strip() not in {"", "+", "-"}
+        )
+        if is_binary_delim:
+            term = "".join(current).strip()
+            if term:
+                terms.append(term)
+            current = [ch] if ch == "-" else []
+            current_has_non_space = ch == "-"
+            prev_non_space = ch if not ch.isspace() else prev_non_space
+            continue
+
+        current.append(ch)
+        if not ch.isspace():
+            current_has_non_space = True
+            prev_non_space = ch
+
+    term = "".join(current).strip()
+    if term:
+        terms.append(term)
+    return terms
+
+
+def normalize_first_factor_sign(factor: str, is_first: bool) -> str:
+    factor = factor.strip()
+    compact = factor.replace(" ", "")
+    if is_first and len(compact) >= 2 and compact[0] in "+-" and re.fullmatch(r"[+-]?[A-Za-z]", compact):
+        return compact[1:]
+    return compact
+
+
+def parse_signed_int_factor(token: str) -> Optional[int]:
+    compact = token.replace(" ", "")
+    if not re.fullmatch(r"[+-]*\d+", compact):
+        return None
+    sign = -1 if compact[:-len(compact.lstrip("+-"))].count("-") % 2 else 1
+    digits = compact.lstrip("+-")
+    return sign * int(digits)
+
+
+def validate_psf_contract(text: str, induction_var: str) -> List[str]:
+    errors: List[str] = []
+    terms = split_psf_terms_for_validation(text)
+    if not terms:
+        # The statement does not explicitly discuss an empty PSF, but generated
+        # zero expressions render as '0', so empty input is never intentional.
+        errors.append("PSF has no terms")
+        return errors
+    if len(terms) > MAX_TERMS:
+        errors.append(f"PSF has {len(terms)} terms, max is {MAX_TERMS}")
+
+    invariant_vars: set[str] = set()
+    for term_index, term in enumerate(terms, 1):
+        raw_factors = [part.strip() for part in term.split("*")]
+        factors = [part for part in raw_factors if part]
+        if not factors:
+            errors.append(f"term #{term_index} has no factors")
+            continue
+        if len(factors) > MAX_FACTORS_PER_TERM:
+            errors.append(
+                f"term #{term_index} has {len(factors)} factors, "
+                f"max is {MAX_FACTORS_PER_TERM}"
+            )
+
+        constants_in_term = 0
+        induction_in_term = 0
+        for factor_index, factor in enumerate(factors):
+            token = normalize_first_factor_sign(factor, factor_index == 0)
+            if not token:
+                errors.append(f"term #{term_index}, factor #{factor_index + 1}: empty factor")
+                continue
+            int_value = parse_signed_int_factor(token)
+            if int_value is not None:
+                constants_in_term += 1
+                if not is_int32(int_value):
+                    errors.append(
+                        f"term #{term_index}, factor #{factor_index + 1}: "
+                        f"constant {int_value} is outside int32"
+                    )
+                continue
+            if re.fullmatch(r"[A-Za-z]", token):
+                if token == induction_var:
+                    induction_in_term += 1
+                else:
+                    invariant_vars.add(token)
+                continue
+            errors.append(
+                f"term #{term_index}, factor #{factor_index + 1}: "
+                f"unsupported factor token {factor!r}"
+            )
+
+        # The wording says each term may contain one constant and one induction.
+        # Repeated variables are allowed, so we do not reject repeated induction
+        # factors by default; many task examples model powers via i*i.
+        if constants_in_term > 1:
+            errors.append(f"term #{term_index} contains {constants_in_term} constants")
+
+    if len(invariant_vars) > MAX_INVARIANTS:
+        errors.append(f"PSF uses {len(invariant_vars)} invariant variables, max is {MAX_INVARIANTS}")
+    return errors
+
+
+def validate_case_contract(case: Case, allow_risky: bool) -> List[str]:
+    errors: List[str] = []
+    lines = case.input_text.splitlines()
+    if len(lines) != 4:
+        return [f"case must contain exactly 4 lines, got {len(lines)}"]
+
+    first = lines[0].split()
+    if len(first) != 4:
+        errors.append("first line must contain induction name, start, end, step")
+        return errors
+    var = first[0]
+    if not re.fullmatch(r"[A-Za-z]", var):
+        errors.append(f"invalid induction variable {var!r}")
+    for label, token in zip(["start", "end", "step"], first[1:]):
+        if not re.fullmatch(r"[+-]?\d+", token):
+            errors.append(f"{label} is not an integer: {token!r}")
+            continue
+        value = int(token)
+        if not is_int32(value):
+            errors.append(f"{label}={value} is outside int32")
+    if first[3] == "0" and not allow_risky:
+        errors.append("step is zero outside risky tests")
+
+    second = lines[1].split()
+    if len(second) != 2:
+        errors.append("second line must contain two memory access sizes")
+    else:
+        for label, token in zip(["size1", "size2"], second):
+            if not re.fullmatch(r"[+-]?\d+", token):
+                errors.append(f"{label} is not an integer: {token!r}")
+                continue
+            value = int(token)
+            if value <= 0:
+                errors.append(f"{label} must be positive, got {value}")
+            if not is_int32(value):
+                errors.append(f"{label}={value} is outside int32")
+
+    errors.extend(f"line 3: {err}" for err in validate_psf_contract(lines[2], var))
+    errors.extend(f"line 4: {err}" for err in validate_psf_contract(lines[3], var))
+    return errors
+
+
+def gen_tl_large_iteration_ranges(_: random.Random, __: int) -> Iterator[Case]:
+    # These cases are tiny syntactically but have enormous iteration spaces.
+    # They catch O(number_of_iterations^2) fallback solvers.
+    yield Case(
+        "tl_iteration", "huge_linear_yes_without_enumeration",
+        make_input("i", 0, 2000000000, 1, 1, 1, "i", "i + 1999999999"),
+        "yes",
+        "Requires reasoning about a huge loop range; brute-force pair enumeration should time out."
+    )
+    yield Case(
+        "tl_iteration", "huge_even_step_parity_no",
+        make_input("i", 0, 2000000000, 2, 1, 1, "i", "i + 1"),
+        "no",
+        "All reached values are even; exact unit-size equality with i+1 is impossible."
+    )
+    yield Case(
+        "tl_iteration", "huge_even_step_overlap_yes",
+        make_input("i", 0, 2000000000, 2, 2, 1, "i", "i + 1"),
+        "yes",
+        "Same iteration overlaps because the first access has size 2."
+    )
+    yield Case(
+        "tl_iteration", "huge_right_bound_not_reached_no",
+        make_input("i", 0, 2147483647, 3, 1, 1, "i", "2147483647"),
+        "no",
+        "The right bound is inside int32 but is not reached by step 3 from zero."
+    )
+    yield Case(
+        "tl_iteration", "huge_negative_step_yes",
+        make_input("i", 2000000000, 0, -1, 1, 1, "i", "i - 1999999999"),
+        "yes",
+        "Huge descending loop; i1=0 and i2=1999999999 give the same address."
+    )
+
+
+def gen_tl_max_psf_shape(_: random.Random, __: int) -> Iterator[Case]:
+    # Maximum-size syntactic shapes within the stated approximate limits:
+    # about 100 terms and 50 factors per term.
+    vars_cycle = ["x", "y", "A", "B", "c", "d", "E"]
+
+    terms: List[str] = []
+    reversed_terms: List[str] = []
+    for t in range(100):
+        factors = [str((t % 7) + 1)]
+        for j in range(49):
+            factors.append(vars_cycle[(t + j) % len(vars_cycle)])
+        terms.append("*".join(factors))
+        reversed_terms.append("*".join(reversed(factors)))
+
+    big_psf = " + ".join(terms)
+    big_psf_reversed_factors = " + ".join(reversed_terms)
+    yield Case(
+        "tl_psf_shape", "max_terms_max_factors_same_expression",
+        make_input("i", 0, 1, 1, 1, 1, big_psf, big_psf),
+        "yes",
+        "Near-max PSF shape with identical expressions; catches slow parsing/simplification."
+    )
+    yield Case(
+        "tl_psf_shape", "max_terms_max_factors_commuted_expression",
+        make_input("i", 0, 1, 1, 1, 1, big_psf, big_psf_reversed_factors),
+        "yes",
+        "Same monomials with reversed factor order; catches expensive or missing canonicalization."
+    )
+
+    cancel_left: List[str] = []
+    for n in range(1, 50):
+        cancel_left.append(f"{n}*x*y*A")
+        cancel_left.append(f"-{n}*A*y*x")
+    yield Case(
+        "tl_psf_shape", "hundred_terms_cancel_to_constant_no",
+        make_input("i", 0, 0, 1, 1, 1, " + ".join(cancel_left + ["5"]), "6"),
+        "no",
+        "Many invariant terms cancel; remaining addresses are 5 and 6 with unit sizes."
+    )
+
+
+PERFORMANCE_GENERATORS: List[Generator] = [gen_tl_large_iteration_ranges, gen_tl_max_psf_shape]
+
+
 
 Generator = Callable[[random.Random, int], Iterator[Case]]
 
@@ -1382,6 +1639,7 @@ RANDOM_GENERATORS: List[Generator] = [
 ]
 
 RISKY_GENERATORS: List[Generator] = [gen_risky_contract]
+PERFORMANCE_GENERATORS: List[Generator] = [gen_tl_large_iteration_ranges, gen_tl_max_psf_shape]
 
 PROFILE_RANDOM_COUNTS = {
     "smoke": 20,
@@ -1391,13 +1649,16 @@ PROFILE_RANDOM_COUNTS = {
 }
 
 
-def collect_cases(seed: int, random_count: int, include_risky: bool) -> List[Case]:
+def collect_cases(seed: int, random_count: int, include_risky: bool, include_tl: bool) -> List[Case]:
     rng = random.Random(seed)
     cases: List[Case] = []
     for generator in FIXED_GENERATORS:
         cases.extend(list(generator(rng, random_count)))
     for generator in RANDOM_GENERATORS:
         cases.extend(list(generator(rng, random_count)))
+    if include_tl:
+        for generator in PERFORMANCE_GENERATORS:
+            cases.extend(list(generator(rng, random_count)))
     if include_risky:
         for generator in RISKY_GENERATORS:
             cases.extend(list(generator(rng, random_count)))
@@ -1405,7 +1666,8 @@ def collect_cases(seed: int, random_count: int, include_risky: bool) -> List[Cas
 
 
 def run_solution(executable: str, case: Case, timeout: float,
-                 allow_stderr: bool) -> Tuple[bool, str, str, Optional[int], str]:
+                 allow_stderr: bool, tl_limit: Optional[float]) -> Tuple[bool, str, str, Optional[int], str, float]:
+    started = time.perf_counter()
     try:
         completed = subprocess.run(
             [executable],
@@ -1417,24 +1679,26 @@ def run_solution(executable: str, case: Case, timeout: float,
             check=False,
         )
     except subprocess.TimeoutExpired as ex:
-        return False, ex.stdout or "", ex.stderr or "", None, "timeout"
+        elapsed = time.perf_counter() - started
+        return False, ex.stdout or "", ex.stderr or "", None, "timeout", elapsed
 
+    elapsed = time.perf_counter() - started
     stdout = completed.stdout
     stderr = completed.stderr
     actual = stdout.strip()
 
     if completed.returncode != 0:
-        return False, stdout, stderr, completed.returncode, "nonzero return code"
+        return False, stdout, stderr, completed.returncode, "nonzero return code", elapsed
     if not allow_stderr and stderr:
-        return False, stdout, stderr, completed.returncode, "stderr is not empty"
-    if actual != case.expected:
-        return False, stdout, stderr, completed.returncode, "wrong answer"
-
-    # Reject extra tokens. Trailing whitespace is fine, but stdout must be exactly
-    # one answer word after stripping.
+        return False, stdout, stderr, completed.returncode, "stderr is not empty", elapsed
     if actual not in {"yes", "no", "maybe"}:
-        return False, stdout, stderr, completed.returncode, "invalid stdout token"
-    return True, stdout, stderr, completed.returncode, "ok"
+        return False, stdout, stderr, completed.returncode, "invalid stdout token", elapsed
+    if actual != case.expected:
+        return False, stdout, stderr, completed.returncode, "wrong answer", elapsed
+    if tl_limit is not None and case.kind.startswith("tl_") and elapsed > tl_limit:
+        return False, stdout, stderr, completed.returncode, f"TL check failed: {elapsed:.3f}s > {tl_limit:.3f}s", elapsed
+
+    return True, stdout, stderr, completed.returncode, "ok", elapsed
 
 
 def dump_cases(cases: Sequence[Case], dump_dir: Path) -> None:
@@ -1449,12 +1713,14 @@ def dump_cases(cases: Sequence[Case], dump_dir: Path) -> None:
 
 
 def print_case_debug(case: Case, stdout: str, stderr: str,
-                     returncode: Optional[int], fail_reason: str) -> None:
+                     returncode: Optional[int], fail_reason: str, elapsed: Optional[float] = None) -> None:
     print("-" * 96)
     print(f"FAILED: [{case.kind}] {case.name}")
     print(f"Failure: {fail_reason}")
     print(f"Reason: {case.reason}")
     print(f"Expected: {case.expected!r}")
+    if elapsed is not None:
+        print(f"Elapsed: {elapsed:.6f}s")
     if returncode is None:
         print("Actual: TIMEOUT")
     else:
@@ -1466,19 +1732,125 @@ def print_case_debug(case: Case, stdout: str, stderr: str,
     print(case.input_text, end="" if case.input_text.endswith("\n") else "\n")
 
 
+def parse_seed_args(seed: int, seeds_text: str, seed_start: Optional[int], seed_count: int) -> List[int]:
+    if seeds_text:
+        result: List[int] = []
+        for part in seeds_text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            result.append(int(part))
+        if not result:
+            raise ValueError("--seeds was provided but no valid seed was found")
+        return result
+    if seed_start is not None:
+        return [seed_start + offset for offset in range(seed_count)]
+    return [seed]
+
+
+def filter_selected_cases(cases: List[Case], only: str) -> Tuple[List[Case], Optional[str]]:
+    if not only:
+        return cases, None
+    selected = {part.strip() for part in only.split(",") if part.strip()}
+    available = {case.kind for case in cases}
+    unknown = selected - available
+    if unknown:
+        return cases, (
+            f"Unknown generator kind(s): {', '.join(sorted(unknown))}\n"
+            f"Available: {', '.join(sorted(available))}"
+        )
+    return [case for case in cases if case.kind in selected], None
+
+
+def validate_cases(cases: Sequence[Case], mode: str, include_risky: bool) -> bool:
+    if mode == "off":
+        return True
+    ok = True
+    for case in cases:
+        allow_risky = include_risky and case.kind.startswith("risky_")
+        errors = validate_case_contract(case, allow_risky=allow_risky)
+        if not errors:
+            continue
+        ok = False
+        print("-" * 96, file=sys.stderr)
+        print(f"CONTRACT VALIDATION FAILED: [{case.kind}] {case.name}", file=sys.stderr)
+        print(f"Reason: {case.reason}", file=sys.stderr)
+        for error in errors:
+            print(f"  - {error}", file=sys.stderr)
+        print("Input:", file=sys.stderr)
+        print(case.input_text, end="" if case.input_text.endswith("\n") else "\n", file=sys.stderr)
+        if mode == "warn":
+            ok = True
+    return ok
+
+
+def run_cases(executable: str, cases: Sequence[Case], args: argparse.Namespace, seed: int) -> Tuple[int, int]:
+    total = len(cases)
+    failed = 0
+    by_kind_total: Dict[str, int] = {}
+    by_kind_failed: Dict[str, int] = {}
+    slowest: List[Tuple[float, str, str]] = []
+
+    for index, case in enumerate(cases, 1):
+        by_kind_total[case.kind] = by_kind_total.get(case.kind, 0) + 1
+        ok, stdout, stderr, returncode, fail_reason, elapsed = run_solution(
+            executable, case, args.timeout, args.allow_stderr, args.tl_limit
+        )
+        slowest.append((elapsed, case.kind, case.name))
+        if not ok:
+            failed += 1
+            by_kind_failed[case.kind] = by_kind_failed.get(case.kind, 0) + 1
+            print_case_debug(case, stdout, stderr, returncode, fail_reason, elapsed)
+            if args.save_fail_dir is not None:
+                args.save_fail_dir.mkdir(parents=True, exist_ok=True)
+                prefix = args.save_fail_dir / f"seed{seed}_{index:05d}_{case.kind}_{case.name}"
+                prefix.with_suffix(".in").write_text(case.input_text, encoding="utf-8")
+                prefix.with_suffix(".ans").write_text(case.expected + "\n", encoding="utf-8")
+                prefix.with_suffix(".reason.txt").write_text(case.reason + "\n", encoding="utf-8")
+            if args.stop_on_fail:
+                print(f"Stopped after first failure at case #{index}/{total} for seed {seed}.")
+                break
+
+    executed = sum(by_kind_total.values())
+    print("=" * 96)
+    print(
+        f"Seed: {seed}, profile: {args.profile}, random_count_per_generator: {args.random_count_effective}, "
+        f"include_tl: {args.include_tl}, include_risky: {args.include_risky}"
+    )
+    print(f"Total: {executed}, passed: {executed - failed}, failed: {failed}")
+    print("By generator:")
+    for kind in sorted(by_kind_total):
+        f = by_kind_failed.get(kind, 0)
+        print(f"  {kind:28s} {by_kind_total[kind] - f:5d}/{by_kind_total[kind]:5d} passed")
+    if slowest:
+        print("Slowest cases:")
+        for elapsed, kind, name in sorted(slowest, reverse=True)[:args.show_slowest]:
+            print(f"  {elapsed:8.4f}s  [{kind}] {name}")
+    return failed, executed
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Total PS-form task test harness")
     parser.add_argument("executable", nargs="?", help="Path to the compiled solution executable")
     parser.add_argument("--seed", type=int, default=1, help="Random seed")
+    parser.add_argument("--seeds", default="", help="Comma-separated seed list, e.g. 1,2,3,42")
+    parser.add_argument("--seed-start", type=int, default=None, help="First seed for a seed range")
+    parser.add_argument("--seed-count", type=int, default=1, help="Number of seeds when --seed-start is used")
     parser.add_argument("--profile", choices=sorted(PROFILE_RANDOM_COUNTS), default="standard",
                         help="Predefined random test volume")
     parser.add_argument("--random-count", type=int, default=None,
                         help="Override number of cases per random generator")
     parser.add_argument("--timeout", type=float, default=1.0, help="Timeout per test in seconds")
+    parser.add_argument("--tl-limit", type=float, default=1.0,
+                        help="Maximum allowed runtime for tl_* cases, in seconds")
+    parser.add_argument("--include-tl", action="store_true",
+                        help="Include performance/TL cases within official-size inputs")
     parser.add_argument("--only", default="",
-                        help="Comma-separated generator kinds to run, e.g. overlap,parser,random_exact")
+                        help="Comma-separated generator kinds to run, e.g. overlap,parser,random_exact,tl_iteration")
     parser.add_argument("--dump-dir", type=Path, default=None,
                         help="Optional directory where .in/.ans/.reason.txt files will be written")
+    parser.add_argument("--save-fail-dir", type=Path, default=None,
+                        help="Optional directory where failed .in/.ans/.reason.txt files will be saved")
     parser.add_argument("--stop-on-fail", action="store_true", help="Stop after first failed test")
     parser.add_argument("--include-risky", action="store_true",
                         help="Include robustness tests that may be outside the official input contract")
@@ -1486,72 +1858,76 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Do not fail if the program writes to stderr")
     parser.add_argument("--shuffle", action="store_true",
                         help="Shuffle test execution order after generation")
+    parser.add_argument("--validate-contract", choices=["off", "warn", "fail"], default="warn",
+                        help="Validate generated tests against the task contract")
+    parser.add_argument("--show-slowest", type=int, default=10,
+                        help="Number of slowest cases to print in the summary")
     parser.add_argument("--list-generators", action="store_true", help="List available generator kinds and exit")
     args = parser.parse_args(argv)
 
     random_count = args.random_count if args.random_count is not None else PROFILE_RANDOM_COUNTS[args.profile]
-    cases = collect_cases(args.seed, random_count, args.include_risky)
+    args.random_count_effective = random_count
 
-    available_kinds = sorted({case.kind for case in cases})
+    try:
+        seeds = parse_seed_args(args.seed, args.seeds, args.seed_start, args.seed_count)
+    except ValueError as ex:
+        print(str(ex), file=sys.stderr)
+        return 2
+
+    # Use the first seed for listing/dumping; actual execution can use many seeds.
+    sample_cases = collect_cases(seeds[0], random_count, args.include_risky, args.include_tl)
+    available_kinds = sorted({case.kind for case in sample_cases})
     if args.list_generators:
         print("Available generator kinds:")
         for kind in available_kinds:
             print(f"  {kind}")
+        print("\nOptional groups:")
+        print("  --include-tl     enables tl_iteration and tl_psf_shape")
+        print("  --include-risky  enables risky_contract")
         return 0
 
-    if args.only:
-        selected = {part.strip() for part in args.only.split(",") if part.strip()}
-        unknown = selected - set(available_kinds)
-        if unknown:
-            print(f"Unknown generator kind(s): {', '.join(sorted(unknown))}", file=sys.stderr)
-            print(f"Available: {', '.join(available_kinds)}", file=sys.stderr)
+    total_failed = 0
+    total_executed = 0
+
+    for seed_index, seed in enumerate(seeds):
+        cases = collect_cases(seed, random_count, args.include_risky, args.include_tl)
+        cases, error = filter_selected_cases(cases, args.only)
+        if error is not None:
+            print(error, file=sys.stderr)
             return 2
-        cases = [case for case in cases if case.kind in selected]
 
-    if args.shuffle:
-        rng = random.Random(args.seed ^ 0xBAD5EED)
-        rng.shuffle(cases)
+        if args.shuffle:
+            rng = random.Random(seed ^ 0xBAD5EED)
+            rng.shuffle(cases)
 
-    if args.dump_dir is not None:
-        dump_cases(cases, args.dump_dir)
-        print(f"Dumped {len(cases)} cases to {args.dump_dir}")
+        if not validate_cases(cases, args.validate_contract, args.include_risky):
+            return 2
 
-    if not args.executable:
-        print("No executable was provided; generation/dump completed only.")
-        return 0
+        if args.dump_dir is not None:
+            dump_target = args.dump_dir if len(seeds) == 1 else args.dump_dir / f"seed_{seed}"
+            dump_cases(cases, dump_target)
+            print(f"Dumped {len(cases)} cases to {dump_target}")
 
-    if not os.path.exists(args.executable):
-        print(f"Executable not found: {args.executable}", file=sys.stderr)
-        return 2
+        if not args.executable:
+            if seed_index == 0:
+                print("No executable was provided; generation/dump completed only.")
+            continue
 
-    total = len(cases)
-    failed = 0
-    by_kind_total: Dict[str, int] = {}
-    by_kind_failed: Dict[str, int] = {}
+        if not os.path.exists(args.executable):
+            print(f"Executable not found: {args.executable}", file=sys.stderr)
+            return 2
 
-    for index, case in enumerate(cases, 1):
-        by_kind_total[case.kind] = by_kind_total.get(case.kind, 0) + 1
-        ok, stdout, stderr, returncode, fail_reason = run_solution(
-            args.executable, case, args.timeout, args.allow_stderr
-        )
-        if not ok:
-            failed += 1
-            by_kind_failed[case.kind] = by_kind_failed.get(case.kind, 0) + 1
-            print_case_debug(case, stdout, stderr, returncode, fail_reason)
-            if args.stop_on_fail:
-                print(f"Stopped after first failure at case #{index}/{total}.")
-                break
+        failed, executed = run_cases(args.executable, cases, args, seed)
+        total_failed += failed
+        total_executed += executed
+        if failed and args.stop_on_fail:
+            break
 
-    executed = sum(by_kind_total.values())
-    print("=" * 96)
-    print(f"Profile: {args.profile}, random_count_per_generator: {random_count}, seed: {args.seed}")
-    print(f"Total: {executed}, passed: {executed - failed}, failed: {failed}")
-    print("By generator:")
-    for kind in sorted(by_kind_total):
-        f = by_kind_failed.get(kind, 0)
-        print(f"  {kind:28s} {by_kind_total[kind] - f:5d}/{by_kind_total[kind]:5d} passed")
+    if len(seeds) > 1 and args.executable:
+        print("=" * 96)
+        print(f"Multi-seed total: {total_executed}, passed: {total_executed - total_failed}, failed: {total_failed}")
 
-    return 0 if failed == 0 else 1
+    return 0 if total_failed == 0 else 1
 
 
 if __name__ == "__main__":
