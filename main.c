@@ -37,9 +37,6 @@ typedef uint64_t u64;
 typedef int64_t i64;
 typedef double f64;
 
-// ------------------------ Constants ------------------------
-static const i128 PRIME_FOR_128 = 551369060952474343;
-
 // ------------------------ Data model ------------------------
 typedef struct Str {
     i64 len;
@@ -96,6 +93,7 @@ typedef struct PsFormDiff {
     i128 free_coefficient;
     bool has_unknown;
     i128 g;
+    i64 max_induction_power;
 } PsFormDiff;
 
 typedef struct InputData {
@@ -190,6 +188,14 @@ void free_dict(const SlowLinearDictionary *slow_linear_dictionary) {
 }
 
 // ------------------------ Numbers ------------------------
+i64 max_i64(i64 a, i64 b) {
+    return a > b ? a : b;
+}
+
+i64 min_i64(i64 a, i64 b) {
+    return a < b ? a : b;
+}
+
 i128 abs_i128(i128 a) {
     return a < 0 ? -a : a;
 }
@@ -198,10 +204,10 @@ i128 pos_mod(i128 a, i128 mod) {
     return ((a % mod) + mod) % mod;
 }
 
-i128 pow_i64_to_i128_mod(i64 a, i64 power) {
+i128 pow_i64_to_i128(i64 a, i64 power) {
     i64 sign = a < 0 ? (power % 2 == 0 ? 1 : -1) : 1;
     i128 v = 1;
-    for (i64 i = 0; i < power; i++) v = (v * a) % PRIME_FOR_128;
+    for (i64 i = 0; i < power; i++) v *= a;
     return abs_i128(v) * sign;
 }
 
@@ -230,10 +236,6 @@ i128 gcd(i128 a, i128 b) {
     return gcd(b, a % b);
 }
 
-i128 mul_mod(i128 a, i128 b) {
-    return ((a % PRIME_FOR_128) * (b % PRIME_FOR_128)) % PRIME_FOR_128;
-}
-
 bool has_modulo_in_range(i128 offset, i128 mod, i128 l, i128 r) {
     assert(mod != 0);
 
@@ -244,6 +246,46 @@ bool has_modulo_in_range(i128 offset, i128 mod, i128 l, i128 r) {
     return first_left <= r;
 }
 
+typedef struct ExtendedGcdResult {
+    i128 Gcd;
+    i128 X;
+    i128 Y;
+} ExtendedGcdResult;
+
+static ExtendedGcdResult extended_gcd(const i128 a, const i128 b) {
+    i128 old_r = a;
+    i128 r = b;
+
+    i128 old_x = 1;
+    i128 x = 0;
+
+    i128 old_y = 0;
+    i128 y = 1;
+
+    while (r != 0) {
+        i128 q = old_r / r;
+
+        i128 next_r = old_r - q * r;
+        old_r = r;
+        r = next_r;
+
+        i128 next_x = old_x - q * x;
+        old_x = x;
+        x = next_x;
+
+        i128 next_y = old_y - q * y;
+        old_y = y;
+        y = next_y;
+    }
+
+    if (old_r < 0) {
+        old_r = -old_r;
+        old_x = -old_x;
+        old_y = -old_y;
+    }
+
+    return (ExtendedGcdResult){old_r, old_x, old_y};
+}
 
 // ------------------------ Random ------------------------
 i64 get_rand64() {
@@ -643,7 +685,7 @@ void substitute_induction_in_terms(TermNode *head, i64 v, char induction_name) {
 
 
 // ------------------------ PsForm difference ------------------------
-void add_ps_form_to_difference(
+void add_ps_form_to_difference_for_current_induction(
     const PsForm *ps_form,
     PsFormDiff *diff,
     char induction_name,
@@ -654,10 +696,38 @@ void add_ps_form_to_difference(
     while (cur != NULL) {
         const TermInfo info = get_term_info(cur, induction_name);
 
-        i128 coefficient = mul_mod(
-            mul_mod(sign, info.scalar),
-            pow_i64_to_i128_mod(induction_value, info.induction_power)
+        i128 coefficient =
+                sign * info.scalar *
+                pow_i64_to_i128(induction_value, info.induction_power);
+
+        if (info.has_unknown and coefficient != 0) {
+            diff->has_unknown = true;
+            diff->g = gcd(diff->g, coefficient);
+        } else {
+            diff->free_coefficient += coefficient;
+        }
+
+        cur = cur->next_node;
+    }
+}
+
+void add_ps_form_to_difference_for_unknown_induction(
+    const PsForm *ps_form,
+    PsFormDiff *diff,
+    const Induction *induction,
+    i64 sign
+) {
+    TermNode *cur = ps_form->list.head;
+    while (cur != NULL) {
+        TermInfo info = get_term_info(cur, induction->induction_name);
+
+        i128 coefficient = sign * info.scalar;
+        diff->max_induction_power = max_i64(
+            diff->max_induction_power,
+            info.induction_power
         );
+
+        info.has_unknown |= info.induction_power != 0;
         if (info.has_unknown and coefficient != 0) {
             diff->has_unknown = true;
             diff->g = gcd(diff->g, coefficient);
@@ -672,7 +742,7 @@ void add_ps_form_to_difference(
 
 // ------------------------ Iterators ------------------------
 i64 get_iterations_count(const Induction *induction) {
-    if (induction->step == 0) return 0;
+    if (induction->step == 0) return 1;
 
     i64 start = induction->start;
     i64 end = induction->end;
@@ -804,10 +874,12 @@ void set_to_dict(SlowLinearDictionary *dict, i64 key, i64 value) {
 // addr1 in [addr2 - s1 + 1, addr2 + s2 - 1]
 // D = addr1 - addr2, so lets sub by addr2
 // => D in [1 - s1, s2 - 1] => yes/maybe
-Result gcd_analyze(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
+Result gcd_analyze_for_current_induction(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
     PsFormDiff diff = {0,false, 0};
-    add_ps_form_to_difference(&rng1->ps_form, &diff, rng1->induction.induction_name, rng1->current_induction_value, 1);
-    add_ps_form_to_difference(&rng2->ps_form, &diff, rng2->induction.induction_name, rng2->current_induction_value, -1);
+    add_ps_form_to_difference_for_current_induction(&rng1->ps_form, &diff, rng1->induction.induction_name,
+                                                    rng1->current_induction_value, 1);
+    add_ps_form_to_difference_for_current_induction(&rng2->ps_form, &diff, rng2->induction.induction_name,
+                                                    rng2->current_induction_value, -1);
 
 
     i64 l = 1 - rng1->ps_form.mem_op_size;
@@ -825,12 +897,12 @@ Result gcd_analyze(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
 }
 
 
-// Tries to evaluate rng1 - rng2 after substituting current induction values.
-// If all symbolic monomials cancel out, success is set to true and the function
-// returns the numeric difference.
-// Otherwise, success is false: the exact difference still depends on unknown variables.
-i64 try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rng2, bool *success) {
-    SlowLinearDictionary monomes_to_coefs = {NULL,NULL, 0, 0};
+void get_sub_monomes_info_for_current_induction(
+    const MemoryRangeState *rng1,
+    const MemoryRangeState *rng2,
+    SlowLinearDictionary *monomes_to_coefs
+) {
+    *monomes_to_coefs = (SlowLinearDictionary){NULL,NULL, 0, 0};
 
     const MemoryRangeState *cur_rng = rng1;
 
@@ -845,11 +917,11 @@ i64 try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rn
         i64 i_hash = calc_vars_hash_of_values(i->list_value, false, cur_rng->induction.induction_name);
 
         set_to_dict(
-            &monomes_to_coefs,
+            monomes_to_coefs,
             i_hash,
-            get_or_default_from_dict(&monomes_to_coefs, i_hash)
+            get_or_default_from_dict(monomes_to_coefs, i_hash)
             + get_value_as_i64(get_last_value_node(i->list_value))
-            * (i64) pow_i64_to_i128_mod(
+            * (i64) pow_i64_to_i128(
                 cur_rng->current_induction_value,
                 get_term_info(i, cur_rng->induction.induction_name).induction_power
             ) * (cur_rng == rng2 ? -1 : 1)
@@ -857,6 +929,59 @@ i64 try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rn
 
         i = i->next_node;
     }
+}
+
+
+void get_sub_monomes_info_for_common_induction(
+    const MemoryRangeState *rng1,
+    const MemoryRangeState *rng2,
+    SlowLinearDictionary *monomes_to_coefs,
+    bool *is_affine_form,
+    i64 *induction_scale1,
+    i64 *induction_scale2
+) {
+    induction_scale1 = 0, induction_scale2 = 0;
+    *monomes_to_coefs = (SlowLinearDictionary){NULL,NULL, 0, 0};
+
+    const MemoryRangeState *cur_rng = rng1;
+
+    TermNode *i = cur_rng->ps_form.list.head;
+    while (true) {
+        if (i == NULL and cur_rng == rng1) {
+            cur_rng = rng2;
+            i = rng2->ps_form.list.head;
+        }
+        if (i == NULL) break;
+
+        TermInfo info = get_term_info(i, cur_rng->induction.induction_name);
+        if (info.induction_power > 1 or (info.induction_power == 1 and info.has_unknown)) {
+            *is_affine_form = false;
+        }
+        if (info.induction_power == 1)
+            *(cur_rng == rng1 ? &induction_scale1 : &induction_scale2) += info.scalar;
+
+        i64 i_hash = calc_vars_hash_of_values(i->list_value, false, '\0');
+
+        set_to_dict(
+            monomes_to_coefs,
+            i_hash,
+            get_or_default_from_dict(monomes_to_coefs, i_hash)
+            + get_value_as_i64(get_last_value_node(i->list_value))
+            * (cur_rng == rng2 ? -1 : 1)
+        );
+
+        i = i->next_node;
+    }
+    *is_affine_form = true;
+}
+
+// Tries to evaluate rng1 - rng2 after substituting current induction values.
+// If all symbolic monomials cancel out, success is set to true and the function
+// returns the numeric difference.
+// Otherwise, success is false: the exact difference still depends on unknown variables.
+i64 try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rng2, bool *success) {
+    SlowLinearDictionary monomes_to_coefs;
+    get_sub_monomes_info_for_current_induction(rng1, rng2, &monomes_to_coefs);
 
     const i64 free_coef_hash = 0;
 
@@ -871,6 +996,54 @@ i64 try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rn
     *success = true;
     free_dict(&monomes_to_coefs);
     return result;
+}
+
+
+Result solve_bounded_affine_2d(i128 c, i128 p, i128 q, i128 l, i128 r, i128 min_ind_v, i128 max_ind_v) {
+}
+
+bool try_gcd_analyze_for_unknown_induction(const MemoryRangeState *rng1, const MemoryRangeState *rng2, Result *value) {
+    SlowLinearDictionary monomes_to_coefs = {NULL,NULL, 0, 0};
+    bool is_affine_form;
+    i64 induction_scale1, induction_scale2;
+    get_sub_monomes_info_for_common_induction(
+        rng1,
+        rng2,
+        &monomes_to_coefs,
+        &is_affine_form,
+        &induction_scale1,
+        &induction_scale2
+    );
+
+    *value = ResultUnknown;
+    if (not is_affine_form) {
+        return false;
+    }
+
+    i64 constant = 0;
+    for (i64 i = 0; i < monomes_to_coefs.count; i++) {
+        if (monomes_to_coefs.keys[i] == 0) {
+            constant = monomes_to_coefs.values[i];
+            continue;
+        }
+        if (monomes_to_coefs.values[i] != 0)
+            return false;
+    }
+
+
+    const i128 c =
+            constant
+            + induction_scale1 * rng1->induction.start
+            + induction_scale2 * rng2->induction.start;
+
+    const i128 p = induction_scale1 * rng1->induction.step;
+    const i128 q = induction_scale2 * rng2->induction.step;
+
+    const i128 l = 1 - rng1->ps_form.mem_op_size;
+    const i128 r = rng2->ps_form.mem_op_size - 1;
+
+    *value = solve_bounded_affine_2d(c, p, q, l, r, rng1->induction.start, get_last_induction_value(&rng1->induction));
+    return true;
 }
 
 
@@ -915,7 +1088,7 @@ Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeSt
         return l <= v and v <= r ? ResultIntersection : ResultNoIntersection;
     }
 
-    return gcd_analyze(rng1, rng2);
+    return gcd_analyze_for_current_induction(rng1, rng2);
 }
 
 // Full fallback solver.
@@ -928,7 +1101,11 @@ Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeSt
 // cnt(no) == total                         ==> ResultNoIntersection
 // cnt(yes) == 0 and cnt(no) != total ==>
 // cnt(maybe) != 0                          ==> ResultUnknown
-Result solve_in_common_slow(const MemoryRangeState state1, const MemoryRangeState state2) {
+Result solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState state2) {
+    if (get_iterations_count(&state1.induction) > (i64) 2e3) {
+        return ResultUnknown;
+    }
+
     MemRangeIterator iterator1 = {state1};
 
     bool maybe_was_at_once = false;
@@ -965,6 +1142,7 @@ Result try_solve_two_pointer_fast(const MemoryRangeState *state1, const MemoryRa
     while (not is_sorted_iterator_out_of_range(&it1) and not is_sorted_iterator_out_of_range(&it2)) {
         bool is_num;
         i64 delta = try_evaluate_number(&it1.iterator.mem_rng_state, &it2.iterator.mem_rng_state, &is_num);
+        // TODO: add gcd analyze
         if (not is_num) {
             *success = false;
             return ResultUnknown;
@@ -985,25 +1163,57 @@ Result try_solve_two_pointer_fast(const MemoryRangeState *state1, const MemoryRa
     return ResultNoIntersection;
 }
 
-Result check_intersection(const InputData *input_data) {
-    if (input_data->induction.step == 0)
-        return ResultUnknown;
+bool try_solve_for_n(const MemoryRangeState state1, const MemoryRangeState state2, Result *value) {
+    if (get_iterations_count(&state1.induction) > (i64) 4e6) {
+        *value = ResultUnknown;
+        return false;
+    }
 
+    const MonotonicInfo info1 = get_monotonic_info(&state1);
+    const MonotonicInfo info2 = get_monotonic_info(&state2);
+    if (info1 != MonotonicUnknownOrNo and info2 != MonotonicUnknownOrNo) {
+        bool success;
+        const Result res = try_solve_two_pointer_fast(&state1, &state2, info1, info2, &success);
+        if (success) {
+            *value = res;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
+    return try_gcd_analyze_for_unknown_induction(state1, state2, value);
+}
+
+// bool try_solve_for_affine(const MemoryRangeState *rng1, const MemoryRangeState *rng2, Result *value) {
+//     SlowLinearDictionary monomes_to_coefs;
+//     get_sub_monomes_info(rng1, rng2, &monomes_to_coefs);
+//
+//     i64 g =
+// }
+
+bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
+    if (try_solve_by_common_gcd(state1, state2, value))
+        return true;
+
+    return false;
+}
+
+Result check_intersection(const InputData *input_data) {
     if (get_iterations_count(&input_data->induction) == 0)
         return ResultNoIntersection;
 
     const MemoryRangeState state1 = {input_data->induction, input_data->first_ps_form, input_data->induction.start};
     const MemoryRangeState state2 = {input_data->induction, input_data->second_ps_form, input_data->induction.start};
 
-    const MonotonicInfo info1 = get_monotonic_info(&state1);
-    const MonotonicInfo info2 = get_monotonic_info(&state2);
-    if (info1 != MonotonicUnknownOrNo and info2 != MonotonicUnknownOrNo) {
-        bool success;
-        Result res = try_solve_two_pointer_fast(&state1, &state2, info1, info2, &success);
-        if (success) return res;
-    }
+    if (input_data->induction.step == 0)
+        return cmp_memory_ranges_state(&state1, &state2);
 
-    return solve_in_common_slow(state1, state2);
+    Result value;
+    if (try_solve_for_const(&state1, &state2, &value)) return value;
+    if (try_solve_for_n(state1, state2, &value)) return value;
+    return solve_for_n_squared(state1, state2);
 }
 
 void input_ps_form(PsForm *first_form) {
@@ -1055,7 +1265,7 @@ signed main(void) {
 #ifdef CLION_DEBUG
     clock_gettime(CLOCK_MONOTONIC, &end);
     f64 elapsed = (f64) (end.tv_sec - start.tv_sec) + (f64) (end.tv_nsec - start.tv_nsec) / 1e9;
-    // printf("%s %lf\n", "time elapsed: ", elapsed);
+    printf("%s %lf\n", "time elapsed: ", elapsed);
 #endif
 
     return 0;
