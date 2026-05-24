@@ -30,7 +30,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
-#include <math.h>
 
 // ------------------------ Typedefs ------------------------
 typedef __int128_t i128;
@@ -94,7 +93,6 @@ typedef struct PsFormDiff {
     i128 free_coefficient;
     bool has_unknown;
     i128 g;
-    i64 max_induction_power;
 } PsFormDiff;
 
 typedef struct InputData {
@@ -183,9 +181,9 @@ void free_input_data(const InputData *input) {
     free_ps_form(&input->second_ps_form);
 }
 
-void free_dict(const LognDictionary *slow_linear_dictionary) {
-    free(slow_linear_dictionary->keys);
-    free(slow_linear_dictionary->values);
+void free_dict(const LognDictionary *dict) {
+    free(dict->keys);
+    free(dict->values);
 }
 
 // ------------------------ Numbers ------------------------
@@ -203,10 +201,6 @@ i64 clamp(i64 l, i64 r, i64 v) {
 
 i128 min_i128(i128 a, i128 b) {
     return a < b ? a : b;
-}
-
-i128 max_i128(i128 a, i128 b) {
-    return a > b ? a : b;
 }
 
 i128 abs_i128(i128 a) {
@@ -364,13 +358,6 @@ void push_back_value_linked_list(LinkedListOfValues *values, const Value *value)
 }
 
 
-TermNode *get_last_term_node(TermNode *head) {
-    while (true) {
-        if (head->next_node == NULL) return head;
-        head = head->next_node;
-    }
-}
-
 TermInfo get_term_info(const TermNode *term, char induction_name) {
     TermInfo info = {0, 1, false};
     ValueNode *node = term->list_value->head;
@@ -411,6 +398,7 @@ void add_value_to_term(const TermNode *term_node, i64 value) {
     last->value.int_value += value;
 }
 
+
 // ------------------------ Parser ------------------------
 
 
@@ -425,8 +413,7 @@ void sub_parse_multiplication(const Str *str, i64 l_bound, i64 r_bound, LinkedLi
         if (state == ParserNumber) {
             if (c == '-' or is_digit(c)) continue;
             if (c == '*') {
-                char *out;
-                mul_value *= strtoll(str->data + l, &out, 10);
+                mul_value *= strtoll(str->data + l, NULL, 10);
                 l = r + 1;
                 state = ParserOther;
                 continue;
@@ -515,41 +502,6 @@ i64 calc_vars_hash_of_values(const LinkedListOfValues *values, bool include_numb
     }
 
     return (i64) hash;
-}
-
-
-// ------------------------ Copy ------------------------
-Str copy_str(const Str *str) {
-    if (str->data == NULL) return (Str){0, NULL};
-
-    const Str cpy_str = {str->len, calloc(str->len + 1, sizeof(char))};
-    memcpy(cpy_str.data, str->data, str->len + 1);
-    return cpy_str;
-}
-
-Value copy_value(const Value *value) {
-    return (Value){copy_str(&value->str_value), value->int_value, value->is_string};
-}
-
-ValueNode *copy_value_node_recursively(const ValueNode *node) {
-    if (node == NULL) return NULL;
-
-    ValueNode *cpy_node = calloc(1, sizeof(ValueNode));
-    cpy_node->value = copy_value(&node->value);
-    cpy_node->next_node = copy_value_node_recursively(node->next_node);
-    return cpy_node;
-}
-
-TermNode *copy_term_node_recursively(const TermNode *node) {
-    if (node == NULL) return NULL;
-
-    TermNode *new_head = calloc(1, sizeof(TermNode));
-    new_head->list_value = calloc(1, sizeof(LinkedListOfValues));
-    new_head->next_node = copy_term_node_recursively(node->next_node);
-
-    new_head->list_value->head = copy_value_node_recursively(node->list_value->head);
-
-    return new_head;
 }
 
 
@@ -646,25 +598,6 @@ void simplify_ps_form(PsForm *ps_form) {
     remove_zeroes(ps_form);
 }
 
-void substitute_induction_in_values(ValueNode *head, i64 v, char induction_name) {
-    ValueNode *cur = head;
-    while (cur != NULL) {
-        if (is_variable(&cur->value) and cur->value.str_value.data[0] == induction_name) {
-            free_value_node(cur);
-            cur->value = (Value){{0,NULL}, v,false};
-        }
-        cur = cur->next_node;
-    }
-}
-
-void substitute_induction_in_terms(TermNode *head, i64 v, char induction_name) {
-    TermNode *cur = head;
-    while (cur != NULL) {
-        substitute_induction_in_values(cur->list_value->head, v, induction_name);
-        cur = cur->next_node;
-    }
-}
-
 
 // ------------------------ PsForm difference ------------------------
 void add_ps_form_to_difference_for_current_induction(
@@ -704,10 +637,6 @@ void add_ps_form_to_difference_for_unknown_induction(
         TermInfo info = get_term_info(cur, induction->induction_name);
 
         i128 coefficient = sign * info.scalar;
-        diff->max_induction_power = max_i64(
-            diff->max_induction_power,
-            info.induction_power
-        );
 
         info.has_unknown |= info.induction_power != 0;
         if (info.has_unknown and coefficient != 0) {
@@ -746,9 +675,6 @@ i64 get_last_induction_value(const Induction *induction) {
     return induction->start + (count - 1) * induction->step;
 }
 
-i64 get_induction_value_by_index(const Induction *induction, i64 ind) {
-    return induction->start + ind * induction->step;
-}
 
 MemRangeIterator make_forward_iterator(const MemoryRangeState *state) {
     MemRangeIterator iterator = {*state};
@@ -796,6 +722,73 @@ bool is_sorted_iterator_out_of_range(const SortedIterator *iterator) {
     return is_iterator_out_of_range(&iterator->iterator);
 }
 
+
+// ------------------------ Costs ------------------------
+static const i128 N_SQUARED_COST_BUDGET = 25000000;
+static const i128 N_SCAN_COST_BUDGET = 25000000;
+static const f64 GUESS_BASE_BUDGET = 20000.0;
+static const i64 GUESS_MIN_RADIUS = 2;
+static const i64 GUESS_MAX_RADIUS = 256;
+
+static i128 estimate_eval_cost_by_terms(i64 term_count) {
+    term_count = max_i64(1, term_count);
+    return (i128) term_count * (i128) term_count;
+}
+
+static i64 get_total_term_count(const MemoryRangeState *state1, const MemoryRangeState *state2) {
+    return size_of_list(state1) + size_of_list(state2);
+}
+
+static i128 estimate_n_squared_cost(
+    const MemoryRangeState *state1,
+    const MemoryRangeState *state2
+) {
+    i64 n = get_iterations_count(&state1->induction);
+    i64 term_count = get_total_term_count(state1, state2);
+
+    return (i128) n * (i128) n * estimate_eval_cost_by_terms(term_count);
+}
+
+static bool should_run_n_squared(
+    const MemoryRangeState *state1,
+    const MemoryRangeState *state2
+) {
+    return estimate_n_squared_cost(state1, state2) <= N_SQUARED_COST_BUDGET;
+}
+
+static i128 estimate_n_scan_cost(
+    const MemoryRangeState *state1,
+    const MemoryRangeState *state2
+) {
+    i64 n = get_iterations_count(&state1->induction);
+    i64 terms = get_total_term_count(state1, state2);
+
+    /*
+     * Conservative estimate for current try_solve_for_n:
+     *
+     * 1. get_monotonic_info(state1): about n evaluations
+     * 2. get_monotonic_info(state2): about n evaluations
+     * 3. two-pointer scan: up to about 2n evaluations
+     * 4. current two-pointer duplicates evaluation through cmp_memory_ranges_state
+     *
+     * Safe simplified estimate:
+     *   cost ~= 8 * n * (terms1 + terms2)^2
+     */
+    return (i128) 8 * (i128) n * estimate_eval_cost_by_terms(terms);
+}
+
+static bool should_run_n(
+    const MemoryRangeState *state1,
+    const MemoryRangeState *state2
+) {
+    i64 n = get_iterations_count(&state1->induction);
+
+    if (n <= 0) {
+        return true;
+    }
+
+    return estimate_n_scan_cost(state1, state2) <= N_SCAN_COST_BUDGET;
+}
 
 // ------------------------ Dictionary ------------------------
 void reserve_dict_capacity(LognDictionary *dict, i64 size) {
@@ -1085,12 +1078,7 @@ Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeSt
 // cnt(yes) == 0 and cnt(no) != total ==>
 // cnt(maybe) != 0                          ==> ResultUnknown
 bool solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState state2, Result *result) {
-    i64 cnt = get_iterations_count(&state1.induction);
-    i64 sz1 = size_of_list(&state1);
-    i64 sz2 = size_of_list(&state2);
-    f64 c = (f64) 2200 / (f64) cnt / (f64) sz1 / (f64) sz2;
-
-    if (c < 1) {
+    if (not should_run_n_squared(&state1, &state2)) {
         *result = ResultUnknown;
         return false;
     }
@@ -1154,13 +1142,7 @@ Result try_solve_two_pointer_fast(const MemoryRangeState *state1, const MemoryRa
 }
 
 bool try_solve_for_n(const MemoryRangeState state1, const MemoryRangeState state2, Result *value) {
-    i64 cnt = get_iterations_count(&state1.induction);
-    i64 sz1 = size_of_list(&state1);
-    i64 sz2 = size_of_list(&state2);
-
-    f64 c = 1e7 / (f64) cnt / (f64) sz1 / (f64) sz2;
-    // printf("%lf\n", c);
-    if (c < 1) {
+    if (not should_run_n(&state1, &state2)) {
         *value = ResultUnknown;
         return false;
     }
@@ -1329,16 +1311,8 @@ i128 count_affine_le(
     return result;
 }
 
-// TODO ПОНЯТЬ ЧТО ЭТО ЗА ХУЙНЯ
 // Counts t in [0; n - 1] such that:
 // (a * t + b) mod m <= limit.
-//
-// Requirements:
-// n >= 0
-// m > 0
-// 0 <= a < m
-// 0 <= b < m
-// 0 <= limit < m
 static i128 count_mod_le(i128 n, i128 m, i128 a, i128 b, i128 limit) {
     assert(n >= 0);
     assert(m > 0);
@@ -1750,7 +1724,7 @@ i64 sqrt_i64(i64 x) {
     return ans;
 }
 
-bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
+bool try_find_numeric_intersection_witness(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
     i64 size;
     i64 *numbers;
     if (not try_get_all_unique_numbers(&state1, &state2, &size, &numbers))
@@ -1758,13 +1732,13 @@ bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Res
 
     i64 step = state1.induction.step;
     i64 sz = size_of_list(&state1) + size_of_list(&state2);
-    f64 c = (f64) 100000 / (f64) sz / (f64) size / (f64) size;
-    f64 constants_step = 1 / c < 1 ? 1 : 1 / c;
-    const i64 steps_left_right = max_i64(2, sqrt_i64((i64) c));
 
+    f64 c = GUESS_BASE_BUDGET / (f64) sz / (f64) size / (f64) size;
+    f64 constants_step = 1 / c < 1 ? 1 : 1 / c;
+
+    i64 steps_left_right = clamp(GUESS_MIN_RADIUS, GUESS_MAX_RADIUS, sqrt_i64((i64) c));
     LognDictionary mem = {NULL,NULL, 0, 0};
 
-    // printf("!%ld %lf %lf %ld\n", steps_left_right, constants_step, c, size);
     for (f64 i_f = 0; ; i_f += constants_step) {
         i64 i = (i64) i_f;
         if (i >= size) break;
@@ -1834,7 +1808,7 @@ Result check_intersection(const InputData *input_data) {
     if (try_solve_for_const(&state1, &state2, &value)) return value;
     if (try_solve_for_n(state1, state2, &value)) return value;
     if (solve_for_n_squared(state1, state2, &value)) return value;
-    if (try_solve_by_guessing(state1, state2, &value)) return value;
+    if (try_find_numeric_intersection_witness(state1, state2, &value)) return value;
     return ResultUnknown;
 }
 
@@ -1888,7 +1862,7 @@ signed main(void) {
 #ifdef CLION_DEBUG
     clock_gettime(CLOCK_MONOTONIC, &end);
     f64 elapsed = (f64) (end.tv_sec - start.tv_sec) + (f64) (end.tv_nsec - start.tv_nsec) / 1e9;
-    printf("%s %lf\n", "time elapsed: ", elapsed);
+    // printf("%s %lf\n", "time elapsed: ", elapsed);
 #endif
 
     return 0;

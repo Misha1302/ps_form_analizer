@@ -904,6 +904,184 @@ def gen_stress(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
+def gen_full_analysis_stress(_: random.Random, __: int) -> Iterator[Case]:
+    """Extra high-value stress/regression cases for full solver analysis.
+
+    This group is intentionally small and mostly fast, so it can stay enabled
+    in normal profiles. Heavier boundary cases are in gen_tl_full_analysis_stress
+    and require --include-tl.
+    """
+    yield Case(
+        "full_analysis_stress", "parser_sign_cancel_to_square_yes",
+        make_input("i", 0, 100, 1, 1, 1,
+                   "-6*x + 6*x + i*i",
+                   "i*i"),
+        "yes",
+        "Signed invariant terms cancel completely; the remaining nonlinear induction expression is identical."
+    )
+    yield Case(
+        "full_analysis_stress", "duplicate_terms_full_cancel_yes",
+        make_input("i", 0, 1000000, 1, 1, 1,
+                   "x + x - 2*x + y*y - y*y + i*i",
+                   "i*i"),
+        "yes",
+        "Duplicate and commutative invariant terms cancel; solver must not return maybe merely because it saw unknown variables."
+    )
+    yield Case(
+        "full_analysis_stress", "common_reversed_large_sum_plus_one_no",
+        make_input("i", 0, 0, 1, 1, 1,
+                   "2*a + 3*b + 4*c + 5*d + 6*e + 7*f + 8*g + 9*h + 10*j + 11*k + 12*l + 13*m + 14*n + 15*o + 16*p + 17*q + 18*r + 19*s + 20*t + 21*u + 22*v + 23*w + 24*x + 25*y + 26*z + i*i",
+                   "26*z + 25*y + 24*x + 23*w + 22*v + 21*u + 20*t + 19*s + 18*r + 17*q + 16*p + 15*o + 14*n + 13*m + 12*l + 11*k + 10*j + 9*h + 8*g + 7*f + 6*e + 5*d + 4*c + 3*b + 2*a + i*i + 1"),
+        "no",
+        "Large common invariant sum is reversed on the right; after cancellation addresses differ by exactly one byte."
+    )
+    yield Case(
+        "full_analysis_stress", "affine_negative_step_yes",
+        make_input("i", 100, 0, -1, 1, 1,
+                   "2*i + 3",
+                   "3*i + 1"),
+        "yes",
+        "Affine solver should work with descending induction; witness exists at i1=i2=2."
+    )
+    yield Case(
+        "full_analysis_stress", "gcd_unknown_even_odd_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "2*x*i*i",
+                   "2*x*i*i + 1"),
+        "no",
+        "The difference is always odd for unit-size equality; this should be proved by gcd/residue reasoning."
+    )
+    yield Case(
+        "full_analysis_stress", "gcd_unknown_square_diff_two_maybe",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 2*x"),
+        "maybe",
+        "x=0 gives conflict; x=1 asks for a square difference of 2, impossible. This is a real maybe."
+    )
+    yield Case(
+        "full_analysis_stress", "guesser_difference_of_squares_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 171*x"),
+        "yes",
+        "Witness requires difference of squares: i1=14, i2=5, because 14^2-5^2=171."
+    )
+    yield Case(
+        "full_analysis_stress", "guesser_ap_residue_blocks_171_maybe",
+        make_input("i", 1, 2147483647, 3, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 171*x"),
+        "maybe",
+        "The standard witness 14,5 is not reachable when all induction values are 1 mod 3; x=0 still gives conflict."
+    )
+    yield Case(
+        "full_analysis_stress", "zero_factor_kills_nonlinear_unknown_plus_one_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "0*x*i*i*i",
+                   "1"),
+        "no",
+        "Zero factor must eliminate the nonlinear mixed term before any expensive or unsafe power evaluation."
+    )
+    yield Case(
+        "full_analysis_stress", "single_iteration_large_power_no_unsigned_wrap",
+        make_input("i", 65536, 65536, 1, 1, 1,
+                   "i*i*i*i",
+                   "0"),
+        "no",
+        "65536^4 is 2^64 mathematically, not 0; catches accidental unsigned-64 wraparound semantics."
+    )
+    yield Case(
+        "full_analysis_stress", "zero_step_unknown_shift_maybe",
+        make_input("i", 42, 42, 0, 1, 1,
+                   "i",
+                   "i + c"),
+        "maybe",
+        "With step=0 and a fixed induction value, unknown c=0 gives conflict while large c separates accesses."
+    )
+    yield Case(
+        "full_analysis_stress", "max_size_boundary_overlap_yes",
+        make_input("i", 0, 0, 1, 2147483647, 1,
+                   "0",
+                   "2147483646"),
+        "yes",
+        "The last byte of the max-size first access is touched by the second access."
+    )
+
+
+def gen_tl_full_analysis_stress(_: random.Random, __: int) -> Iterator[Case]:
+    """Heavier stress cases for --include-tl.
+
+    These cases target the slow paths near their intended budgets: n-scan,
+    n^2 fallback, and guesser exhaustion. Keep them out of default runs.
+    """
+    yield Case(
+        "tl_full_analysis_stress", "n_scan_max_ratio_sqrt2_no",
+        make_input("i", 1, 781250, 1, 1, 1,
+                   "2*i*i",
+                   "4*i*i"),
+        "no",
+        "Near the n-scan budget for terms=2. Equality would require i1^2=2*i2^2 for positive integers."
+    )
+    yield Case(
+        "tl_full_analysis_stress", "n_scan_square_plus_two_no",
+        make_input("i", 0, 347221, 1, 1, 1,
+                   "i*i",
+                   "i*i + 2"),
+        "no",
+        "Near the n-scan budget for terms=3. Difference of two squares cannot be 2."
+    )
+    yield Case(
+        "tl_full_analysis_stress", "n2_max_unknown_square_diff_two_maybe",
+        make_input("i", 0, 1824, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 2*x"),
+        "maybe",
+        "Near the n^2 budget: x=0 gives conflict, x=1 has no square-difference-2 witness."
+    )
+    yield Case(
+        "tl_full_analysis_stress", "n2_numeric_nonmonotonic_no",
+        make_input("i", 0, 1094, 1, 1, 1,
+                   "i*i - 1000*i",
+                   "i*i - 1000*i + 2"),
+        "no",
+        "Non-monotonic numeric polynomial should fall to exact n^2; equation factors into same-parity factors and cannot equal 2."
+    )
+    yield Case(
+        "tl_full_analysis_stress", "guesser_ratio_sqrt2_maybe",
+        make_input("i", 1, 2147483647, 1, 1, 1,
+                   "1000000*x*i*i",
+                   "2000000*x*i*i"),
+        "maybe",
+        "For x=1 equality requires i1^2=2*i2^2, impossible for positive integers; x=0 gives conflict."
+    )
+    yield Case(
+        "tl_full_analysis_stress", "guesser_many_unknown_coeffs_maybe",
+        make_input("i", 1, 2147483647, 1, 1, 1,
+                   "1000000*a*i*i + 3000000*b*i*i + 7000000*c*i*i + 13000000*d*i*i",
+                   "2000000*a*i*i + 5000000*b*i*i + 11000000*c*i*i + 17000000*d*i*i"),
+        "maybe",
+        "Many independent unknown coefficients increase one-check cost; all-zero invariants give conflict, a=1 gives a sqrt(2) no-case."
+    )
+    common = " + ".join(f"{k}*A" for k in range(2, 92))
+    yield Case(
+        "tl_full_analysis_stress", "many_common_distractors_square_witness_50_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   f"{common} + x*i*i",
+                   f"{common} + x*i*i + 2500*x"),
+        "yes",
+        "Ninety common distractor coefficients should not hide the true witness i1=50,i2=0."
+    )
+    yield Case(
+        "tl_full_analysis_stress", "descending_step_difference_of_squares_yes",
+        make_input("i", 2147483645, 5, -3, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 171*x"),
+        "yes",
+        "Descending AP still contains 14 and 5; witness 14^2-5^2=171."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Random exact-oracle and metamorphic generators
 # ---------------------------------------------------------------------------
@@ -1750,7 +1928,7 @@ def gen_tl_guess_adversarial(_: random.Random, __: int) -> Iterator[Case]:
     yield Case(
         "tl_guess_adversarial",
         "square_witness_descending_step_three_yes",
-        make_input("i", 2147483647, 5, -3, 1, 1,
+        make_input("i", 2147483645, 5, -3, 1, 1,
                    "x*i*i",
                    "x*i*i + 171*x"),
         "yes",
@@ -2692,11 +2870,161 @@ def gen_hunt_guesser_candidates() -> List[Case]:
     return cases
 
 
+
+
+def make_tl_hunt_monotonic_case(cnt: int, degree: int, mode: str, common_terms: int) -> Case:
+    cnt = max(1, min(5000000, cnt))
+    degree = max(2, min(6, degree))
+    common_terms = max(0, min(90, common_terms))
+
+    power = "*".join(["i"] * degree)
+    common = make_tl_hunt_common_terms(common_terms, "A", 2)
+
+    if mode == "identity":
+        psf1 = join_optional_common(common, power)
+        psf2 = join_optional_common(common, power)
+        expected = "yes"
+        reason = "identity should be recognized structurally, not by scanning the whole monotonic range"
+    elif mode == "parity_no":
+        psf1 = join_optional_common(common, f"2*{power}")
+        psf2 = join_optional_common(common, f"2*{power} + 1")
+        expected = "no"
+        reason = "pure nonlinear parity no-case; should be modular/structural, not a long scan"
+    elif mode == "shift_two_no":
+        psf1 = join_optional_common(common, power)
+        psf2 = join_optional_common(common, f"{power} + 2")
+        expected = "no"
+        reason = "nonlinear monotonic no-case intended to force two-pointer/scan exhaustion"
+    else:
+        raise ValueError(f"unknown monotonic hunt mode: {mode}")
+
+    return Case(
+        "tl_hunt_monotonic",
+        f"mono_cnt{cnt}_terms{common_terms}_deg{degree}_{mode}",
+        make_input("i", 0, cnt - 1, 1, 1, 1, psf1, psf2),
+        expected,
+        "Model-guided TL hunter: " + reason + "."
+    )
+
+
+def gen_hunt_monotonic_candidates() -> List[Case]:
+    cases: List[Case] = []
+    # Straddles common hand-written thresholds: 4e5, 2e6, 4e6 and just above.
+    for cnt in [99999, 199999, 399999, 400000, 400001, 799999, 1500000, 2500000, 3999999, 4000000, 4000001]:
+        for degree in [2, 3, 4]:
+            for mode in ["identity", "parity_no", "shift_two_no"]:
+                for common_terms in [0, 4, 16]:
+                    cases.append(make_tl_hunt_monotonic_case(cnt, degree, mode, common_terms))
+    return cases
+
+
+def make_tl_hunt_psf_shape_case(term_count: int, factor_count: int, mode: str) -> Case:
+    term_count = max(1, min(100, term_count))
+    factor_count = max(1, min(50, factor_count))
+    vars_cycle = ["x", "y", "A", "B", "c", "d", "E", "F", "G", "H"]
+
+    if mode in {"same", "commuted"}:
+        terms: List[str] = []
+        reversed_terms: List[str] = []
+        for term_index in range(term_count):
+            factors = [str((term_index % 17) + 1)]
+            for factor_index in range(max(0, factor_count - 1)):
+                factors.append(vars_cycle[(term_index + factor_index) % len(vars_cycle)])
+            terms.append("*".join(factors))
+            reversed_terms.append("*".join(reversed(factors)))
+        left = " + ".join(terms)
+        right = left if mode == "same" else " + ".join(reversed_terms)
+        expected = "yes"
+        reason = "max-shape equal/commuted PSF should be normalized without pathological parsing/canonicalization time"
+    elif mode == "cancel_no":
+        terms = []
+        pairs = max(1, min(49, (term_count - 2) // 2))
+        for n in range(1, pairs + 1):
+            terms.append(f"{n}*x*y*A")
+            terms.append(f"-{n}*A*y*x")
+        left = " + ".join(terms + ["5"])
+        right = "6"
+        expected = "no"
+        reason = "many large invariant products cancel to a constant no-case"
+    else:
+        raise ValueError(f"unknown psf shape hunt mode: {mode}")
+
+    return Case(
+        "tl_hunt_psf_shape",
+        f"psf_terms{term_count}_factors{factor_count}_{mode}",
+        make_input("i", 0, 1, 1, 1, 1, left, right),
+        expected,
+        "Model-guided TL hunter: " + reason + "."
+    )
+
+
+def gen_hunt_psf_shape_candidates() -> List[Case]:
+    cases: List[Case] = []
+    for term_count in [10, 25, 50, 75, 100]:
+        for factor_count in [5, 10, 20, 35, 50]:
+            for mode in ["same", "commuted", "cancel_no"]:
+                cases.append(make_tl_hunt_psf_shape_case(term_count, factor_count, mode))
+    return cases
+
+
+def make_tl_hunt_common_cancel_poly_case(cnt: int, common_terms: int, degree: int, mode: str) -> Case:
+    cnt = max(1, min(5000, cnt))
+    common_terms = max(0, min(90, common_terms))
+    degree = max(2, min(5, degree))
+    power = "*".join(["i"] * degree)
+
+    vars_cycle = ["a", "b", "c", "d", "e", "A", "B", "C", "Q", "p"]
+    common_parts: List[str] = []
+    for index in range(common_terms):
+        v1 = vars_cycle[index % len(vars_cycle)]
+        v2 = vars_cycle[(index * 3 + 1) % len(vars_cycle)]
+        common_parts.append(f"{index + 2}*{v1}*{v2}")
+    common = " + ".join(common_parts)
+
+    if mode == "identity":
+        core1 = power
+        core2 = power
+        expected = "yes"
+    elif mode == "shift_two_no":
+        core1 = power
+        core2 = f"{power} + 2"
+        expected = "no"
+    elif mode == "parity_no":
+        core1 = f"2*{power}"
+        core2 = f"2*{power} + 1"
+        expected = "no"
+    else:
+        raise ValueError(f"unknown common-cancel mode: {mode}")
+
+    return Case(
+        "tl_hunt_common_cancel",
+        f"cc_cnt{cnt}_terms{common_terms}_deg{degree}_{mode}",
+        make_input("i", 0, cnt - 1, 1, 1, 1,
+                   join_optional_common(common, core1),
+                   join_optional_common(common, core2)),
+        expected,
+        "Model-guided TL hunter: heavy common invariant part must cancel before exact nonlinear induction reasoning."
+    )
+
+
+def gen_hunt_common_cancel_candidates() -> List[Case]:
+    cases: List[Case] = []
+    for cnt in [128, 256, 512, 1024, 1536, 1999, 2000, 2500, 4000]:
+        for common_terms in [0, 4, 16, 32, 64, 90]:
+            for degree in [2, 3]:
+                for mode in ["identity", "shift_two_no", "parity_no"]:
+                    cases.append(make_tl_hunt_common_cancel_poly_case(cnt, common_terms, degree, mode))
+    return cases
+
+
 def initial_tl_hunt_candidates() -> List[Case]:
     cases: List[Case] = []
     cases.extend(gen_hunt_two_pointer_candidates())
     cases.extend(gen_hunt_n2_candidates())
     cases.extend(gen_hunt_guesser_candidates())
+    cases.extend(gen_hunt_monotonic_candidates())
+    cases.extend(gen_hunt_psf_shape_candidates())
+    cases.extend(gen_hunt_common_cancel_candidates())
     return cases
 
 
@@ -2710,6 +3038,32 @@ def deduplicate_cases(cases: Sequence[Case]) -> List[Case]:
         seen.add(key)
         result.append(case)
     return result
+
+
+def limit_hunt_frontier(cases: Sequence[Case], limit: int, rng: random.Random) -> List[Case]:
+    result = list(cases)
+    if limit <= 0 or len(result) <= limit:
+        return result
+
+    by_kind: Dict[str, List[Case]] = {}
+    for case in result:
+        by_kind.setdefault(case.kind, []).append(case)
+
+    for family_cases in by_kind.values():
+        rng.shuffle(family_cases)
+
+    limited: List[Case] = []
+    while len(limited) < limit and by_kind:
+        for kind in list(by_kind.keys()):
+            family_cases = by_kind[kind]
+            if family_cases:
+                limited.append(family_cases.pop())
+                if len(limited) >= limit:
+                    break
+            if not family_cases:
+                del by_kind[kind]
+
+    return limited
 
 
 def mutate_tl_case(case: Case) -> List[Case]:
@@ -2764,6 +3118,49 @@ def mutate_tl_case(case: Case) -> List[Case]:
                     result.append(make_tl_hunt_guesser_case(new_c, new_dist, new_step))
         return result
 
+    match = re.fullmatch(r"mono_cnt(\d+)_terms(\d+)_deg(\d+)_(identity|parity_no|shift_two_no)", case.name)
+    if match:
+        cnt = int(match.group(1))
+        terms = int(match.group(2))
+        degree = int(match.group(3))
+        mode = match.group(4)
+        for multiplier in [0.55, 0.75, 0.90, 0.97, 1.03, 1.10, 1.30, 1.70]:
+            for delta_terms in [-16, -8, -4, -1, 1, 4, 8, 16]:
+                new_cnt = max(8, min(5000000, int(cnt * multiplier)))
+                new_terms = max(0, min(90, terms + delta_terms))
+                for new_degree in sorted({2, 3, 4, degree}):
+                    for new_mode in sorted({mode, "identity", "parity_no", "shift_two_no"}):
+                        result.append(make_tl_hunt_monotonic_case(new_cnt, new_degree, new_mode, new_terms))
+        return result
+
+    match = re.fullmatch(r"psf_terms(\d+)_factors(\d+)_(same|commuted|cancel_no)", case.name)
+    if match:
+        terms = int(match.group(1))
+        factors = int(match.group(2))
+        mode = match.group(3)
+        for delta_terms in [-25, -10, -5, 5, 10, 25]:
+            for delta_factors in [-20, -10, -5, 5, 10, 20]:
+                new_terms = max(1, min(100, terms + delta_terms))
+                new_factors = max(1, min(50, factors + delta_factors))
+                for new_mode in sorted({mode, "same", "commuted", "cancel_no"}):
+                    result.append(make_tl_hunt_psf_shape_case(new_terms, new_factors, new_mode))
+        return result
+
+    match = re.fullmatch(r"cc_cnt(\d+)_terms(\d+)_deg(\d+)_(identity|shift_two_no|parity_no)", case.name)
+    if match:
+        cnt = int(match.group(1))
+        terms = int(match.group(2))
+        degree = int(match.group(3))
+        mode = match.group(4)
+        for multiplier in [0.60, 0.80, 0.92, 0.98, 1.02, 1.08, 1.25, 1.60]:
+            for delta_terms in [-16, -8, -4, -1, 1, 4, 8, 16]:
+                new_cnt = max(8, min(5000, int(cnt * multiplier)))
+                new_terms = max(0, min(90, terms + delta_terms))
+                for new_degree in sorted({2, 3, degree}):
+                    for new_mode in sorted({mode, "identity", "shift_two_no", "parity_no"}):
+                        result.append(make_tl_hunt_common_cancel_poly_case(new_cnt, new_terms, new_degree, new_mode))
+        return result
+
     return result
 
 
@@ -2800,13 +3197,14 @@ def run_tl_hunter_round(
             args.strict_output,
         )
 
-        interesting_threshold = max(0.0, args.tl_limit * args.hunt_near_factor)
-        if elapsed >= interesting_threshold or not ok:
-            remember_interesting_case(
-                best,
-                TlHuntMeasurement(elapsed, case, fail_reason),
-                args.hunt_keep,
-            )
+        # Always keep the slowest cases, not only near-TL cases.
+        # Otherwise a fast solution produces an empty `best` list and the hunter
+        # never mutates toward the true boundary.
+        remember_interesting_case(
+            best,
+            TlHuntMeasurement(elapsed, case, fail_reason),
+            args.hunt_keep,
+        )
 
         if not ok:
             failed += 1
@@ -2858,6 +3256,7 @@ def hunt_tl_cases(executable: str, args: argparse.Namespace) -> int:
     rng = random.Random(args.seed ^ 0x71A11EED)
     frontier = deduplicate_cases(initial_tl_hunt_candidates())
     rng.shuffle(frontier)
+    frontier = limit_hunt_frontier(frontier, args.hunt_max_candidates, rng)
 
     best: List[TlHuntMeasurement] = []
     total_failed = 0
@@ -2888,6 +3287,7 @@ def hunt_tl_cases(executable: str, args: argparse.Namespace) -> int:
             mutated.extend(mutate_tl_case(slow_case))
         frontier = deduplicate_cases(mutated)
         rng.shuffle(frontier)
+        frontier = limit_hunt_frontier(frontier, args.hunt_max_candidates, rng)
 
     save_tl_hunter_best(best, args.save_hunt_dir)
 
@@ -2937,6 +3337,7 @@ FIXED_GENERATORS: List[Generator] = [
     gen_mixed_modulo_no,
     gen_interval_modulo_boundaries,
     gen_stress,
+    gen_full_analysis_stress,
 ]
 
 RANDOM_GENERATORS: List[Generator] = [
@@ -2963,6 +3364,7 @@ PERFORMANCE_GENERATORS: List[Generator] = [
     gen_tl_nonlinear_gcd_hard,
     gen_tl_monotonic_scan_adversarial,
     gen_tl_psf_max_valid_adversarial,
+    gen_tl_full_analysis_stress,
 ]
 
 PROFILE_RANDOM_COUNTS = {
@@ -3313,6 +3715,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Store cases whose runtime is at least this fraction of --tl-limit")
     parser.add_argument("--save-hunt-dir", type=Path, default=None,
                         help="Directory where slowest TL-hunter .in/.ans/.reason.txt files are saved")
+    parser.add_argument("--hunt-max-candidates", type=int, default=1200,
+                        help="Maximum TL-hunter candidates per round; 0 means unlimited")
     args = parser.parse_args(argv)
 
     random_count = args.random_count if args.random_count is not None else PROFILE_RANDOM_COUNTS[args.profile]
@@ -3332,11 +3736,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for kind in available_kinds:
             print(f"  {kind}")
         print("\nOptional groups:")
-        print("  --include-tl     enables tl_iteration, tl_psf_shape, tl_affine_geometry, tl_affine_random, tl_unknown_fast, tl_guess_adversarial, tl_nonlinear_gcd_hard, tl_monotonic_scan_adversarial, tl_psf_max_valid_adversarial")
-        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers, n2_solver_contract_edges, guess_boundary_edges, empty_zero_psf_edges, monotonic_threshold_edges")
+        print("  --include-tl     enables tl_iteration, tl_psf_shape, tl_affine_geometry, tl_affine_random, tl_unknown_fast, tl_guess_adversarial, tl_nonlinear_gcd_hard, tl_monotonic_scan_adversarial, tl_psf_max_valid_adversarial, tl_full_analysis_stress")
+        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers, n2_solver_contract_edges, guess_boundary_edges, empty_zero_psf_edges, monotonic_threshold_edges, full_analysis_stress")
         print("  --include-risky  enables risky_contract and risky_ub_sanitizer")
         print("  --strict-output  use for final-submit checks: no debug timing or extra stdout")
-        print("  --hunt-tl        runs model-guided TL hunting: tl_hunt_two_pointer, tl_hunt_n2, tl_hunt_guesser")
+        print("  --hunt-tl        runs model-guided TL hunting: two-pointer, n2, guesser, monotonic, psf-shape, common-cancel")
         return 0
 
     total_failed = 0
