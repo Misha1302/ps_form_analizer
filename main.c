@@ -196,6 +196,10 @@ i64 min_i64(i64 a, i64 b) {
     return a < b ? a : b;
 }
 
+i64 clamp(i64 l, i64 r, i64 v) {
+    return min_i64(max_i64(l, v), r);
+}
+
 i128 min_i128(i128 a, i128 b) {
     return a < b ? a : b;
 }
@@ -770,6 +774,10 @@ i64 get_last_induction_value(const Induction *induction) {
     assert(count > 0);
 
     return induction->start + (count - 1) * induction->step;
+}
+
+i64 get_induction_value_by_index(const Induction *induction, i64 ind) {
+    return induction->start + ind * induction->step;
 }
 
 MemRangeIterator make_forward_iterator(const MemoryRangeState *state) {
@@ -1589,6 +1597,124 @@ bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState 
     return try_solve_affine(*state1, *state2, value);
 }
 
+i64 size_of_list(const MemoryRangeState *state) {
+    const TermNode *i = state->ps_form.list.head;
+    i64 cnt = 0;
+
+    while (i != NULL) {
+        cnt++;
+        i = i->next_node;
+    }
+
+    return cnt;
+}
+
+bool try_get_all_numbers(const MemoryRangeState *state1, const MemoryRangeState *state2, i64 *size, i64 **numbers) {
+    *size = size_of_list(state1) + size_of_list(state2) + 1;
+    *numbers = calloc(*size, sizeof(i64));
+    (*numbers)[*size - 1] = 0;
+
+    const TermNode *i = state1->ps_form.list.head;
+    i64 cnt = 0;
+    while (cnt != *size - 1) {
+        if (i == NULL) {
+            i = state2->ps_form.list.head;
+        }
+
+        ValueNode *last_node = get_last_value_node(i->list_value);
+        if (not is_number(&last_node->value))
+            return false;
+        (*numbers)[cnt] = get_value_as_i64(last_node);
+
+        cnt++;
+        i = i->next_node;
+    }
+
+    return true;
+}
+
+bool try_get_yes_with_current_values(MemoryRangeState *state1, MemoryRangeState *state2, i64 num1, i64 num2,
+                                     Result *value) {
+    state1->current_induction_value = num1, state2->current_induction_value = num2;
+    i64 v;
+    i64 l = 1 - state1->ps_form.mem_op_size;
+    i64 r = state2->ps_form.mem_op_size - 1;
+    if (try_evaluate_number(state1, state2, &v))
+        if (l <= v and v <= r) {
+            *value = ResultIntersection;
+            return true;
+        }
+
+    return false;
+}
+
+i64 get_nearest_induction_value(const Induction *induction, const i64 v) {
+    i64 count = get_iterations_count(induction);
+    assert(count != 0);
+
+    if (induction->step == 0) return induction->start;
+
+    i64 l = induction->start;
+    i64 r = get_last_induction_value(induction);
+    if (l > r) swap_i64(&l, &r);
+
+    i64 target = clamp(l, r, v);
+
+    i64 d = abs_i64(induction->step);
+    i64 rem = (i64) pos_mod(target - induction->start, d);
+    i64 lower = target - rem;
+    i64 upper = lower + d;
+
+    assert(l <= lower and lower <= r);
+
+    if (abs_i64(v - upper) < abs_i64(v - lower) and l <= upper and upper <= r) {
+        return upper;
+    }
+    return lower;
+}
+
+bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
+    // 150 * 150 * 50 = 1'125'000
+
+    i64 size;
+    i64 *numbers;
+    if (not try_get_all_numbers(&state1, &state2, &size, &numbers))
+        return false;
+
+    i64 step = state1.induction.step;
+
+    static const i64 steps_left_right = 50;
+    for (i64 i = 0; i < size; i++) {
+        for (i64 j = 0; j < size; j++) {
+            i64 v;
+
+            for (i64 k = -steps_left_right; k <= steps_left_right; k++) {
+                if (try_get_yes_with_current_values(
+                    &state1, &state2,
+                    get_nearest_induction_value(&state1.induction, numbers[i] + step * k),
+                    get_nearest_induction_value(&state1.induction, numbers[j] + step * k),
+                    value
+                )) {
+                    free(numbers);
+                    return true;
+                }
+                if (try_get_yes_with_current_values(
+                    &state1, &state2,
+                    get_nearest_induction_value(&state1.induction, numbers[i] * step + step * k),
+                    get_nearest_induction_value(&state1.induction, numbers[j] * step + step * k),
+                    value
+                )) {
+                    free(numbers);
+                    return true;
+                }
+            }
+        }
+    }
+
+    free(numbers);
+    return false;
+}
+
 Result check_intersection(const InputData *input_data) {
     if (get_iterations_count(&input_data->induction) == 0)
         return ResultNoIntersection;
@@ -1600,6 +1726,7 @@ Result check_intersection(const InputData *input_data) {
         return cmp_memory_ranges_state(&state1, &state2);
 
     Result value;
+    if (try_solve_by_guessing(state1, state2, &value)) return value;
     if (try_solve_for_const(&state1, &state2, &value)) return value;
     if (try_solve_for_n(state1, state2, &value)) return value;
     return solve_for_n_squared(state1, state2);

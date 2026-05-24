@@ -1361,6 +1361,162 @@ def gen_submission_blockers(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
+
+def gen_nearest_induction_witness(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "nearest_induction_witness",
+        "nonzero_start_same_mixed_expression_yes",
+        make_input("i", 5, 20, 3, 1, 1,
+                   "x*i",
+                   "x*i"),
+        "yes",
+        "Same mixed expression must conflict. Catches nearest-value bugs when start is not congruent to 0 modulo step."
+    )
+    yield Case(
+        "nearest_induction_witness",
+        "nonzero_start_reachable_shift_yes",
+        make_input("i", 5, 20, 3, 1, 1,
+                   "x*i",
+                   "x*i + 3*x"),
+        "yes",
+        "For every x choose i1=i2+3, for example i1=8,i2=5. Catches arithmetic-progression residue handling."
+    )
+    yield Case(
+        "nearest_induction_witness",
+        "nonzero_start_unreachable_shift_maybe",
+        make_input("i", 5, 20, 3, 1, 1,
+                   "x*i",
+                   "x*i + x"),
+        "maybe",
+        "x=0 gives conflict, but x=1 would require i1-i2=1, impossible in this arithmetic progression."
+    )
+    yield Case(
+        "nearest_induction_witness",
+        "negative_step_same_mixed_expression_yes",
+        make_input("i", 20, 5, -3, 1, 1,
+                   "x*i",
+                   "x*i"),
+        "yes",
+        "Same expression must conflict also for descending induction values."
+    )
+    yield Case(
+        "nearest_induction_witness",
+        "negative_step_reachable_shift_yes",
+        make_input("i", 20, 5, -3, 1, 1,
+                   "x*i",
+                   "x*i + 3*x"),
+        "yes",
+        "The value set is still {5,8,11,14,17,20}; reachable difference 3 must be handled for negative step."
+    )
+
+
+def gen_witness_candidate_quality(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "witness_candidate_quality",
+        "coefficient_five_but_witness_needs_zero_and_one_yes",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "5*x*i",
+                   "5*x*i + 5*x"),
+        "yes",
+        "For every x choose i1=1,i2=0. Coefficients are 5, so coefficient-only guessing may miss the witness."
+    )
+    yield Case(
+        "witness_candidate_quality",
+        "square_coefficient_seven_witness_needs_one_zero_yes",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "7*x*i*i",
+                   "7*x*i*i + 7*x"),
+        "yes",
+        "For every x choose i1=1,i2=0. Tests that small induction values are always probed."
+    )
+    yield Case(
+        "witness_candidate_quality",
+        "square_witness_needs_five_zero_yes",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 25*x"),
+        "yes",
+        "For every x choose i1=5,i2=0. Requires probing more than just 0 and 1."
+    )
+    yield Case(
+        "witness_candidate_quality",
+        "square_unreachable_difference_maybe",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 10*x"),
+        "maybe",
+        "x=0 gives conflict, but x=1 asks for square difference 10, impossible over integer induction values."
+    )
+
+
+def gen_global_gcd_no_hard(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "global_gcd_no_hard",
+        "nonzero_start_even_odd_mixed_no",
+        make_input("i", 5, 5000, 3, 1, 1,
+                   "2*x*i",
+                   "2*x*i + 1"),
+        "no",
+        "2*x*(i1-i2)-1 is always odd; nonzero start and step 3 must not break gcd reasoning."
+    )
+    yield Case(
+        "global_gcd_no_hard",
+        "negative_step_even_odd_mixed_no",
+        make_input("i", 5000, 5, -3, 1, 1,
+                   "2*x*i",
+                   "2*x*i + 1"),
+        "no",
+        "Same parity proof, but with descending induction."
+    )
+    yield Case(
+        "global_gcd_no_hard",
+        "mixed_polynomial_all_even_vs_odd_no",
+        make_input("i", -100, 100, 1, 1, 1,
+                   "2*x*i + 4*y*i*i + 6*A*B",
+                   "2*c*i + 4*B*A + 1"),
+        "no",
+        "Every variable-dependent part is even; unit-size equality against odd shift is impossible."
+    )
+    yield Case(
+        "global_gcd_no_hard",
+        "mod_four_mixed_classes_no",
+        make_input("i", -100, 100, 1, 1, 1,
+                   "4*x*i + 4*y + 2",
+                   "4*A*i + 4*B"),
+        "no",
+        "Left-minus-right is always 2 modulo 4, so zero is impossible."
+    )
+
+
+def gen_solver_order_blockers(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "solver_order_blockers",
+        "large_mixed_witness_before_fallback_yes",
+        make_input("i", 0, 1000000, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + x"),
+        "yes",
+        "Must be solved by witness search before any artificial n^2 limit returns maybe."
+    )
+    yield Case(
+        "solver_order_blockers",
+        "large_mixed_same_expression_before_fallback_yes",
+        make_input("i", 0, 1000000, 1, 1, 1,
+                   "x*i + y*i*i + 7",
+                   "x*i + y*i*i + 7"),
+        "yes",
+        "Identical mixed nonlinear PSFs must be yes, not maybe due to fallback limit."
+    )
+    yield Case(
+        "solver_order_blockers",
+        "large_same_iteration_byte_overlap_yes",
+        make_input("i", 0, 1000000, 1, 4, 1,
+                   "x*i*i + 100",
+                   "x*i*i + 103"),
+        "yes",
+        "Same iteration always overlaps by byte range; unknown mixed nonlinear part cancels."
+    )
+
 def gen_zero_step_official(_: random.Random, __: int) -> Iterator[Case]:
     # Based on the clarification that step=0 is finite for this task.  To avoid
     # over-encoding an ambiguous wrong-direction convention, official cases here
@@ -1403,6 +1559,12 @@ def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
         make_input("i", 10, 0, 1, 1, 1, "i", "i"),
         "no",
         "Robustness only: positive step with left>right can be treated as no iterations."
+    )
+    yield Case(
+        "risky_contract", "zero_step_start_not_equal_end",
+        make_input("i", 7, 10, 0, 1, 1, "i", "7"),
+        "no",
+        "Robustness only: start!=end with step=0 is intentionally left out of the official group."
     )
 
 
@@ -2026,15 +2188,6 @@ def gen_tl_unknown_fast_paths(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
-PERFORMANCE_GENERATORS: List[Generator] = [
-    gen_tl_large_iteration_ranges,
-    gen_tl_max_psf_shape,
-    gen_tl_affine_geometry,
-    gen_tl_affine_random,
-    gen_tl_unknown_fast_paths,
-]
-
-
 
 Generator = Callable[[random.Random, int], Iterator[Case]]
 
@@ -2052,6 +2205,10 @@ FIXED_GENERATORS: List[Generator] = [
     gen_nonlinear_induction,
     gen_mixed_induction_invariant,
     gen_submission_blockers,
+    gen_nearest_induction_witness,
+    gen_witness_candidate_quality,
+    gen_global_gcd_no_hard,
+    gen_solver_order_blockers,
     gen_zero_step_official,
     gen_invariant_modulo_no,
     gen_factor_sign_zero,
@@ -2440,6 +2597,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  {kind}")
         print("\nOptional groups:")
         print("  --include-tl     enables tl_iteration, tl_psf_shape, tl_affine_geometry, tl_affine_random, tl_unknown_fast")
+        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers")
         print("  --include-risky  enables risky_contract")
         print("  --strict-output  use for final-submit checks: no debug timing or extra stdout")
         return 0
