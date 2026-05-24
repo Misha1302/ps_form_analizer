@@ -31,7 +31,7 @@
 #include <stdint.h>
 #include <string.h>
 
-// ------------------------ Typedefs ------------------------
+// ------------------------ Type aliases ------------------------
 typedef __int128_t i128;
 typedef uint64_t u64;
 typedef int64_t i64;
@@ -136,7 +136,7 @@ typedef enum Result {
 } Result;
 
 
-// ------------------------ Free ------------------------
+// ------------------------ Memory management ------------------------
 void free_value_node(const ValueNode *node) {
     if (node->value.str_value.data != NULL)
         free(node->value.str_value.data);
@@ -186,7 +186,7 @@ void free_dict(const LognDictionary *dict) {
     free(dict->values);
 }
 
-// ------------------------ Numbers ------------------------
+// ------------------------ Numeric helpers ------------------------
 i64 max_i64(i64 a, i64 b) {
     return a > b ? a : b;
 }
@@ -222,6 +222,25 @@ i64 abs_i64(i64 a) {
     return a < 0 ? -a : a;
 }
 
+
+i64 sqrt_i64(i64 x) {
+    x = abs_i64(x);
+
+    i64 l = 0, r = x, ans = -1;
+    while (l <= r) {
+        i64 m = (l + r) / 2;
+
+        if (m * m <= x) {
+            l = m + 1;
+            ans = m;
+        } else {
+            r = m - 1;
+        }
+    }
+
+    return ans;
+}
+
 void swap_i64(i64 *l, i64 *r) {
     i64 v = *l;
     *l = *r;
@@ -253,7 +272,7 @@ bool has_modulo_in_range(i128 offset, i128 mod, i128 l, i128 r) {
     return first_left <= r;
 }
 
-// ------------------------ Random ------------------------
+// ------------------------ Randomization helpers ------------------------
 i64 get_rand64() {
     return ((i64) rand() << 32) | (i64) rand(); // NOLINT(*-msc50-cpp)
 }
@@ -282,22 +301,13 @@ i64 i64_to_rand(const i64 value) {
 }
 
 
-// ------------------------ Str ------------------------
+// ------------------------ String and character helpers ------------------------
 bool is_digit(const char c) {
     return '0' <= c and c <= '9';
 }
 
-bool is_number(const Value *value) {
-    return not value->is_string;
-}
-
-
 bool is_variable_c(const char c) {
     return 'a' <= c and c <= 'z' or 'A' <= c and c <= 'Z';
-}
-
-bool is_variable(const Value *value) {
-    return value->is_string;
 }
 
 void remove_spaces(Str *str) {
@@ -316,7 +326,15 @@ void remove_spaces(Str *str) {
     str->len = len;
 }
 
-// ------------------------ Nodes ------------------------
+// ------------------------ PS-form node helpers ------------------------
+bool is_number(const Value *value) {
+    return not value->is_string;
+}
+
+bool is_variable(const Value *value) {
+    return value->is_string;
+}
+
 i64 get_value_as_i64(const ValueNode *node) {
     return node->value.int_value;
 }
@@ -477,11 +495,16 @@ void parse_ps_form(const Str *str, PsForm *form) {
     }
 }
 
-// ------------------------ Hash ------------------------
+// ------------------------ Symbolic hashing ------------------------
 
-// Builds a lightweight key for the symbolic part of a monomial.
-// When include_numbers is false, numeric coefficients are ignored.
-// The current induction variable can also be ignored because it is substituted separately.
+// Builds a compact key for the symbolic part of a monomial.
+//
+// Numeric coefficients are usually ignored because they are stored separately
+// as the last multiplier after PS-form normalization. The current induction
+// variable can also be ignored when it is substituted by a concrete value.
+//
+// This key is used only as an internal grouping key for already parsed
+// one-character variables.
 i64 calc_vars_hash_of_values(const LinkedListOfValues *values, bool include_numbers, char induction_name) {
     const ValueNode *cur = values->head;
     u64 hash = 0;
@@ -505,7 +528,7 @@ i64 calc_vars_hash_of_values(const LinkedListOfValues *values, bool include_numb
 }
 
 
-// ------------------------ Simplification ------------------------
+// ------------------------ PS-form simplification ------------------------
 void simplify_values_inner_coefficients(LinkedListOfValues *values) {
     i64 coef = 1;
     ValueNode *prev = NULL;
@@ -599,7 +622,7 @@ void simplify_ps_form(PsForm *ps_form) {
 }
 
 
-// ------------------------ PsForm difference ------------------------
+// ------------------------ PS-form difference helpers ------------------------
 void add_ps_form_to_difference_for_current_induction(
     const PsForm *ps_form,
     PsFormDiff *diff,
@@ -651,7 +674,7 @@ void add_ps_form_to_difference_for_unknown_induction(
 }
 
 
-// ------------------------ Iterators ------------------------
+// ------------------------ Induction iterators ------------------------
 i64 get_iterations_count(const Induction *induction) {
     if (induction->step == 0) return 1;
 
@@ -723,7 +746,7 @@ bool is_sorted_iterator_out_of_range(const SortedIterator *iterator) {
 }
 
 
-// ------------------------ Costs ------------------------
+// ------------------------ Cost guards ------------------------
 static const i128 N_SQUARED_COST_BUDGET = 25000000;
 static const i128 N_SCAN_COST_BUDGET = 25000000;
 static const f64 GUESS_BASE_BUDGET = 20000.0;
@@ -749,6 +772,12 @@ static i128 estimate_n_squared_cost(
     return (i128) n * (i128) n * estimate_eval_cost_by_terms(term_count);
 }
 
+// Conservative cost limits for fallback strategies.
+//
+// The task has a strict time limit, so expensive exact scans are used only
+// when their estimated cost is small enough. If a strategy is skipped, the
+// solver does not guess "no"; it falls through to other strategies or returns
+// "maybe".
 static bool should_run_n_squared(
     const MemoryRangeState *state1,
     const MemoryRangeState *state2
@@ -762,18 +791,6 @@ static i128 estimate_n_scan_cost(
 ) {
     i64 n = get_iterations_count(&state1->induction);
     i64 terms = get_total_term_count(state1, state2);
-
-    /*
-     * Conservative estimate for current try_solve_for_n:
-     *
-     * 1. get_monotonic_info(state1): about n evaluations
-     * 2. get_monotonic_info(state2): about n evaluations
-     * 3. two-pointer scan: up to about 2n evaluations
-     * 4. current two-pointer duplicates evaluation through cmp_memory_ranges_state
-     *
-     * Safe simplified estimate:
-     *   cost ~= 8 * n * (terms1 + terms2)^2
-     */
     return (i128) 8 * (i128) n * estimate_eval_cost_by_terms(terms);
 }
 
@@ -790,7 +807,7 @@ static bool should_run_n(
     return estimate_n_scan_cost(state1, state2) <= N_SCAN_COST_BUDGET;
 }
 
-// ------------------------ Dictionary ------------------------
+// ------------------------ Ordered dictionary ------------------------
 void reserve_dict_capacity(LognDictionary *dict, i64 size) {
     if (dict->capacity >= size) return;
 
@@ -866,7 +883,7 @@ void arithmetic_add_to_dict(LognDictionary *dict, const i64 key, const i64 value
     set_or_insert_to_dict_by_index(dict, key, value + (found ? dict->values[index] : 0), found, index);
 }
 
-// ------------------------ Analyzers ------------------------
+// ------------------------ Difference analyzers ------------------------
 
 // Checks whether two memory ranges may overlap using a gcd-based condition.
 //
@@ -879,7 +896,7 @@ void arithmetic_add_to_dict(LognDictionary *dict, const i64 key, const i64 value
 // can hit the allowed interval.
 //
 // addr1 in [addr2 - s1 + 1, addr2 + s2 - 1]
-// D = addr1 - addr2, so lets sub by addr2
+// D = addr1 - addr2, so subtract addr2 from both sides.
 // => D in [1 - s1, s2 - 1] => yes/maybe
 Result gcd_analyze_for_current_induction(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
     PsFormDiff diff = {0};
@@ -1026,7 +1043,7 @@ bool try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *r
 }
 
 
-// ------------------------ Monotonic ------------------------
+// ------------------------ Monotonic analysis ------------------------
 
 // Detects whether the address sequence is monotonic over the induction range.
 // Unknown is returned if consecutive differences cannot be evaluated exactly
@@ -1055,7 +1072,7 @@ MonotonicInfo get_monotonic_info(const MemoryRangeState *state) {
 }
 
 
-// ------------------------ Solvers ------------------------
+// ------------------------ Solver strategies ------------------------
 Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
     i64 v;
     if (try_evaluate_number(rng1, rng2, &v)) {
@@ -1214,17 +1231,11 @@ i128 count_affine_le(
         return 0;
     }
 
-    // Normalize b to be non-negative:
-    // b * x, x in [0; x_count - 1]
-    // If b < 0, substitute x = x_count - 1 - x'.
     if (b < 0) {
         a += b * (x_count - 1);
         b = -b;
     }
 
-    // Normalize c to be non-negative:
-    // c * y, y in [0; y_count - 1]
-    // If c < 0, substitute y = y_count - 1 - y'.
     if (c < 0) {
         a += c * (y_count - 1);
         c = -c;
@@ -1258,16 +1269,14 @@ i128 count_affine_le(
         return x_count * y_count;
     }
 
-    // Last x where at least y = 0 is possible:
-    // b * x <= s
+
     i128 x_last = min_i128(x_count - 1, s / b);
 
     if (x_last < 0) {
         return 0;
     }
 
-    // Last x where all y are possible:
-    // b * x + c * (y_count - 1) <= s
+
     i128 full_last = -1;
 
     if (s >= c * (y_count - 1)) {
@@ -1289,20 +1298,7 @@ i128 count_affine_le(
 
     i128 partial_count = partial_right - partial_left + 1;
 
-    // For x in [partial_left; partial_right]:
-    //
-    // count_y(x) = floor((s - b * x) / c) + 1
-    //
-    // This has a negative coefficient by x.
-    // Reverse x inside this segment:
-    //
-    // x = partial_right - t
-    //
-    // Then:
-    //
-    // s - b * x = s - b * partial_right + b * t
-    //
-    // Now coefficient near t is positive, so floor_sum applies.
+
     i128 base = s - b * partial_right;
 
     result += partial_count;
@@ -1320,11 +1316,6 @@ static i128 count_mod_le(i128 n, i128 m, i128 a, i128 b, i128 limit) {
     assert(0 <= b and b < m);
     assert(0 <= limit and limit < m);
 
-    // For x = a*t + b:
-    //
-    // floor((x + m - 1 - limit) / m) - floor(x / m)
-    //
-    // equals 1 iff x mod m > limit.
     i128 greater_count =
             calc_floor_sum(n, m, a, b + m - 1 - limit)
             - calc_floor_sum(n, m, a, b);
@@ -1394,8 +1385,7 @@ static bool try_solve_unknown_affine_1d(
         return false;
     }
 
-    // If the interval length covers all residues modulo unknown_g,
-    // then some unknown multiple is residue-compatible for every t.
+
     i128 width = right - left + 1;
 
     if (width >= unknown_g) {
@@ -1413,41 +1403,26 @@ static bool try_solve_unknown_affine_1d(
     i128 compatible_count = 0;
 
     if (residue_left <= residue_right) {
-        compatible_count = count_mod_in_plain_interval(
-            n,
-            m,
-            step_mod,
-            base_mod,
-            residue_left,
-            residue_right
-        );
+        compatible_count = count_mod_in_plain_interval(n, m, step_mod, base_mod, residue_left, residue_right);
     } else {
-        // Wrapped interval modulo m:
-        // [residue_left; m - 1] U [0; residue_right]
         compatible_count =
-                count_mod_in_plain_interval(
-                    n,
-                    m,
-                    step_mod,
-                    base_mod,
-                    residue_left,
-                    m - 1
-                )
-                +
-                count_mod_in_plain_interval(
-                    n,
-                    m,
-                    step_mod,
-                    base_mod,
-                    0,
-                    residue_right
-                );
+                count_mod_in_plain_interval(n, m, step_mod, base_mod, residue_left, m - 1)
+                + count_mod_in_plain_interval(n, m, step_mod, base_mod, 0, residue_right);
     }
 
     *value = compatible_count > 0 ? ResultUnknown : ResultNoIntersection;
     return true;
 }
 
+// Handles affine differences of the form:
+//
+//   D(x, y) = A + B*x + C*y + unknown_part
+//
+// where x and y are iteration indices of the two memory operations.
+// Without unknown coefficients, the number of pairs satisfying
+// left <= D(x, y) <= right is counted exactly.
+// With unknown invariant coefficients, the solver only uses residue
+// compatibility and therefore returns either "no" or "maybe".
 bool try_solve_affine(MemoryRangeState rng1, MemoryRangeState rng2, Result *value) {
     LognDictionary monomes_to_coefs;
     bool is_affine_form;
@@ -1457,15 +1432,10 @@ bool try_solve_affine(MemoryRangeState rng1, MemoryRangeState rng2, Result *valu
     i64 free_coef;
     i128 unknown_g;
     get_sub_monomes_info_for_common_induction(
-        &rng1,
-        &rng2,
-        &monomes_to_coefs,
-        &is_affine_form,
-        &ind_scale1,
-        &ind_scale2,
-        &has_unknown_coef,
-        &free_coef,
-        &unknown_g
+        &rng1, &rng2,
+        &monomes_to_coefs, &is_affine_form,
+        &ind_scale1, &ind_scale2,
+        &has_unknown_coef, &free_coef, &unknown_g
     );
     free_dict(&monomes_to_coefs);
 
@@ -1519,7 +1489,13 @@ bool try_solve_affine(MemoryRangeState rng1, MemoryRangeState rng2, Result *valu
     return true;
 }
 
-bool try_get_mem_range(MemoryRangeState rng, i128 *l1, i128 *r1) {
+// Computes a conservative numeric address range for forms without unknown
+// invariant variables.
+//
+// If both memory ranges are numeric and their value intervals do not overlap,
+// the operations are definitely independent. If ranges overlap, this check is
+// inconclusive because it ignores correlations between terms.
+bool try_get_mem_range(const MemoryRangeState rng, i128 *l1, i128 *r1) {
     TermNode *i = rng.ps_form.list.head;
     i128 minv = 0, maxv = 0;
 
@@ -1576,6 +1552,12 @@ bool try_prove_disjoint_by_numeric_range(
     return false;
 }
 
+// Tries to prove global disjointness using a gcd residue abstraction.
+//
+// The induction variable is treated as another unknown contributor here.
+// If the required overlap interval contains no value congruent to the fixed
+// part modulo the gcd of all variable coefficients, intersection is impossible.
+// Otherwise, this check is inconclusive and later strategies must decide.
 bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeState *state2,
                              Result *value) {
     PsFormDiff diff = {0};
@@ -1603,6 +1585,12 @@ bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeSt
     return false;
 }
 
+// Runs cheap global checks before iteration-based solvers.
+//
+// These checks try to prove disjointness by numeric ranges, then by a common
+// gcd residue test, and finally handle affine forms exactly when possible.
+// If none of them gives a complete answer, later solvers may still try
+// monotonic scanning, full pair scanning, or witness search.
 bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
     if (try_prove_disjoint_by_numeric_range(state1, state2, value))
         return true;
@@ -1615,7 +1603,7 @@ bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState 
 
 bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRangeState *state2, i64 *size,
                                 i64 **numbers) {
-    i64 capacity = size_of_list(state1) + size_of_list(state2) + 1;
+    const i64 capacity = size_of_list(state1) + size_of_list(state2) + 1;
     *numbers = calloc(capacity, sizeof(i64));
 
     i64 xors = 0, prev_xors = 0, prev_prev_xors = 0;
@@ -1628,14 +1616,14 @@ bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRang
             i = state2->ps_form.list.head;
         }
 
-        ValueNode *last_node = get_last_value_node(i->list_value);
+        const ValueNode *last_node = get_last_value_node(i->list_value);
         if (not is_number(&last_node->value)) {
             free(*numbers);
             return false;
         }
 
 
-        i64 v = get_value_as_i64(last_node);
+        const i64 v = get_value_as_i64(last_node);
         if (iterations_count <= 1 or (xors ^ v) != prev_prev_xors) {
             (*numbers)[*size] = v;
             xors ^= v;
@@ -1655,9 +1643,9 @@ bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRang
 
 bool try_get_yes_with_current_values(MemoryRangeState *state1, MemoryRangeState *state2, i64 num1, i64 num2,
                                      Result *value, LognDictionary *mem) {
-    i64 hash = (i64) hash_pair_i64(num1, num2);
+    const i64 hash = (i64) hash_pair_i64(num1, num2);
     bool found;
-    i64 index = get_index_in_dict(mem, hash, &found);
+    const i64 index = get_index_in_dict(mem, hash, &found);
     if (found) {
         i64 v = mem->values[index];
         if (v < 0) return false;
@@ -1668,8 +1656,8 @@ bool try_get_yes_with_current_values(MemoryRangeState *state1, MemoryRangeState 
 
     state1->current_induction_value = num1, state2->current_induction_value = num2;
     i64 v;
-    i64 l = 1 - state1->ps_form.mem_op_size;
-    i64 r = state2->ps_form.mem_op_size - 1;
+    const i64 l = 1 - state1->ps_form.mem_op_size;
+    const i64 r = state2->ps_form.mem_op_size - 1;
     if (try_evaluate_number(state1, state2, &v))
         if (l <= v and v <= r) {
             set_or_insert_to_dict_by_index(mem, hash, ResultIntersection, found, index);
@@ -1682,8 +1670,7 @@ bool try_get_yes_with_current_values(MemoryRangeState *state1, MemoryRangeState 
 }
 
 i64 get_nearest_induction_value(const Induction *induction, const i64 v) {
-    i64 count = get_iterations_count(induction);
-    assert(count != 0);
+    assert(get_iterations_count(induction) != 0);
 
     if (induction->step == 0) return induction->start;
 
@@ -1691,12 +1678,12 @@ i64 get_nearest_induction_value(const Induction *induction, const i64 v) {
     i64 r = get_last_induction_value(induction);
     if (l > r) swap_i64(&l, &r);
 
-    i64 target = clamp(l, r, v);
+    const i64 target = clamp(l, r, v);
 
-    i64 d = abs_i64(induction->step);
-    i64 rem = (i64) pos_mod(target - induction->start, d);
-    i64 lower = target - rem;
-    i64 upper = lower + d;
+    const i64 d = abs_i64(induction->step);
+    const i64 rem = (i64) pos_mod(target - induction->start, d);
+    const i64 lower = target - rem;
+    const i64 upper = lower + d;
 
     assert(l <= lower and lower <= r);
 
@@ -1706,24 +1693,15 @@ i64 get_nearest_induction_value(const Induction *induction, const i64 v) {
     return lower;
 }
 
-i64 sqrt_i64(i64 x) {
-    x = abs_i64(x);
-
-    i64 l = 0, r = x, ans = -1;
-    while (l <= r) {
-        i64 m = (l + r) / 2;
-
-        if (m * m <= x) {
-            l = m + 1;
-            ans = m;
-        } else {
-            r = m - 1;
-        }
-    }
-
-    return ans;
-}
-
+// Heuristic witness search.
+//
+// This pass is intentionally one-sided: it may only prove ResultIntersection.
+// It never proves ResultNoIntersection. Every candidate pair is still checked
+// by try_evaluate_number before returning "yes", so a failed search only means
+// that this strategy did not find a witness.
+//
+// This keeps the solver conservative: the heuristic can improve practical
+// coverage, but it cannot turn an unknown or disjoint case into a false "yes".
 bool try_find_numeric_intersection_witness(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
     i64 size;
     i64 *numbers;
@@ -1794,6 +1772,14 @@ bool try_find_numeric_intersection_witness(MemoryRangeState state1, MemoryRangeS
     return false;
 }
 
+// Main solver pipeline.
+//
+// The order is from cheap/global checks to more expensive or less complete
+// strategies. Every strategy is conservative:
+// - ResultIntersection is returned only after proving a concrete overlap;
+// - ResultNoIntersection is returned only after proving all relevant cases safe;
+// - ResultUnknown is used when invariant variables or cost limits prevent
+//   a complete decision.
 Result check_intersection(const InputData *input_data) {
     if (get_iterations_count(&input_data->induction) == 0)
         return ResultNoIntersection;
@@ -1812,6 +1798,7 @@ Result check_intersection(const InputData *input_data) {
     return ResultUnknown;
 }
 
+// ------------------------ Input ------------------------
 void input_ps_form(PsForm *first_form) {
     size_t capacity = 0;
     Str ps_form_1_str = {0, NULL};
@@ -1828,7 +1815,6 @@ void input_ps_form(PsForm *first_form) {
     free(ps_form_1_str.data);
 }
 
-// ------------------------ Input ------------------------
 InputData input(void) {
     Induction induction;
     scanf("%c %ld %ld %ld\n", &induction.induction_name, &induction.start, &induction.end, &induction.step);
@@ -1862,7 +1848,7 @@ signed main(void) {
 #ifdef CLION_DEBUG
     clock_gettime(CLOCK_MONOTONIC, &end);
     f64 elapsed = (f64) (end.tv_sec - start.tv_sec) + (f64) (end.tv_nsec - start.tv_nsec) / 1e9;
-    // printf("%s %lf\n", "time elapsed: ", elapsed);
+    printf("%s %lf\n", "time elapsed: ", elapsed);
 #endif
 
     return 0;
