@@ -30,6 +30,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 
 // ------------------------ Typedefs ------------------------
 typedef __int128_t i128;
@@ -107,12 +108,12 @@ typedef struct MemRangeIterator {
 } MemRangeIterator;
 
 
-typedef struct SlowLinearDictionary {
+typedef struct LognDictionary {
     i64 *keys;
     i64 *values;
     i64 count;
     i64 capacity;
-} SlowLinearDictionary;
+} LognDictionary;
 
 typedef enum MonotonicInfo {
     MonotonicInc,
@@ -182,7 +183,7 @@ void free_input_data(const InputData *input) {
     free_ps_form(&input->second_ps_form);
 }
 
-void free_dict(const SlowLinearDictionary *slow_linear_dictionary) {
+void free_dict(const LognDictionary *slow_linear_dictionary) {
     free(slow_linear_dictionary->keys);
     free(slow_linear_dictionary->values);
 }
@@ -335,16 +336,8 @@ bool is_variable_c(const char c) {
     return 'a' <= c and c <= 'z' or 'A' <= c and c <= 'Z';
 }
 
-bool is_variable_str(const Str *str) {
-    return str->len == 1
-           and (
-               'a' <= str->data[0] and str->data[0] <= 'z'
-               or 'A' <= str->data[0] and str->data[0] <= 'Z'
-           );
-}
-
 bool is_variable(const Value *value) {
-    return value->is_string and is_variable_str(&value->str_value);
+    return value->is_string;
 }
 
 void remove_spaces(Str *str) {
@@ -828,8 +821,8 @@ bool is_sorted_iterator_out_of_range(const SortedIterator *iterator) {
 
 
 // ------------------------ Dictionary ------------------------
-void reserve_dict_capacity(SlowLinearDictionary *dict, i64 size) {
-    if (dict->capacity > size) return;
+void reserve_dict_capacity(LognDictionary *dict, i64 size) {
+    if (dict->capacity >= size) return;
 
     dict->capacity *= 2;
     if (dict->capacity <= 4) dict->capacity = size < 4 ? 4 : size;
@@ -846,33 +839,61 @@ void reserve_dict_capacity(SlowLinearDictionary *dict, i64 size) {
     dict->keys = reallocated_keys, dict->values = reallocated_values;
 }
 
-i64 get_index_in_dict(const SlowLinearDictionary *dict, const i64 key) {
-    i64 index = -1;
-    for (i64 i = 0; i < dict->count; i++)
-        if (dict->keys[i] == key) {
-            index = i;
-            break;
+i64 get_index_in_dict(const LognDictionary *dict, const i64 key, bool *found) {
+    *found = false;
+
+    i64 l = 0, r = dict->count - 1, index = -1;
+    while (l <= r) {
+        i64 m = (l + r) / 2;
+        if (dict->keys[m] <= key) {
+            l = m + 1;
+            index = m;
+            *found |= dict->keys[index] == key;
+        } else {
+            r = m - 1;
         }
+    }
 
     return index;
 }
 
-i64 get_or_default_from_dict(const SlowLinearDictionary *dict, i64 key) {
-    const i64 index = get_index_in_dict(dict, key);
-    return index >= 0 ? dict->values[index] : 0;
+i64 get_or_default_from_dict(const LognDictionary *dict, const i64 key) {
+    bool found;
+    const i64 index = get_index_in_dict(dict, key, &found);
+    return found ? dict->values[index] : 0;
 }
 
-void set_to_dict(SlowLinearDictionary *dict, i64 key, i64 value) {
-    i64 index = get_index_in_dict(dict, key);
 
-    if (index == -1) {
-        index = dict->count;
+void set_or_insert_to_dict_by_index(LognDictionary *dict, const i64 key, const i64 value, bool found, i64 index) {
+    if (not found) {
         reserve_dict_capacity(dict, dict->count + 1);
+
+        memmove(dict->keys + index + 2, dict->keys + index + 1, (dict->count - index - 1) * sizeof(i64));
+        memmove(dict->values + index + 2, dict->values + index + 1, (dict->count - index - 1) * sizeof(i64));
+
+        index = index + 1;
+        dict->keys[index] = key;
+        dict->values[index] = value;
+
         dict->count++;
     }
 
     dict->keys[index] = key;
     dict->values[index] = value;
+}
+
+void set_to_dict(LognDictionary *dict, const i64 key, const i64 value) {
+    bool found;
+    i64 index = get_index_in_dict(dict, key, &found);
+
+    set_or_insert_to_dict_by_index(dict, key, value, found, index);
+}
+
+void arithmetic_add_to_dict(LognDictionary *dict, const i64 key, const i64 value) {
+    bool found;
+    i64 index = get_index_in_dict(dict, key, &found);
+
+    set_or_insert_to_dict_by_index(dict, key, value + (found ? dict->values[index] : 0), found, index);
 }
 
 // ------------------------ Analyzers ------------------------
@@ -916,9 +937,9 @@ Result gcd_analyze_for_current_induction(const MemoryRangeState *rng1, const Mem
 void get_sub_monomes_info_for_current_induction(
     const MemoryRangeState *rng1,
     const MemoryRangeState *rng2,
-    SlowLinearDictionary *monomes_to_coefs
+    LognDictionary *monomes_to_coefs
 ) {
-    *monomes_to_coefs = (SlowLinearDictionary){NULL,NULL, 0, 0};
+    *monomes_to_coefs = (LognDictionary){NULL,NULL, 0, 0};
 
     const MemoryRangeState *cur_rng = rng1;
 
@@ -932,11 +953,10 @@ void get_sub_monomes_info_for_current_induction(
 
         i64 i_hash = calc_vars_hash_of_values(i->list_value, false, cur_rng->induction.induction_name);
 
-        set_to_dict(
+        arithmetic_add_to_dict(
             monomes_to_coefs,
             i_hash,
-            get_or_default_from_dict(monomes_to_coefs, i_hash)
-            + get_value_as_i64(get_last_value_node(i->list_value))
+            get_value_as_i64(get_last_value_node(i->list_value))
             * (i64) pow_i64_to_i128(
                 cur_rng->current_induction_value,
                 get_term_info(i, cur_rng->induction.induction_name).induction_power
@@ -951,7 +971,7 @@ void get_sub_monomes_info_for_current_induction(
 void get_sub_monomes_info_for_common_induction(
     const MemoryRangeState *rng1,
     const MemoryRangeState *rng2,
-    SlowLinearDictionary *monomes_to_coefs,
+    LognDictionary *monomes_to_coefs,
     bool *is_affine_form,
     i64 *induction_scale1,
     i64 *induction_scale2,
@@ -964,7 +984,7 @@ void get_sub_monomes_info_for_common_induction(
     *is_affine_form = true;
     *has_unknown_coef = false;
     *induction_scale1 = 0, *induction_scale2 = 0;
-    *monomes_to_coefs = (SlowLinearDictionary){NULL,NULL, 0, 0};
+    *monomes_to_coefs = (LognDictionary){NULL,NULL, 0, 0};
 
     const MemoryRangeState *cur_rng = rng1;
 
@@ -1019,7 +1039,7 @@ void get_sub_monomes_info_for_common_induction(
 // returns the numeric difference.
 // Otherwise, success is false: the exact difference still depends on unknown variables.
 bool try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rng2, i64 *value) {
-    SlowLinearDictionary monomes_to_coefs;
+    LognDictionary monomes_to_coefs;
     get_sub_monomes_info_for_current_induction(rng1, rng2, &monomes_to_coefs);
 
     const i64 free_coef_hash = 0;
@@ -1087,9 +1107,10 @@ Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeSt
 // cnt(no) == total                         ==> ResultNoIntersection
 // cnt(yes) == 0 and cnt(no) != total ==>
 // cnt(maybe) != 0                          ==> ResultUnknown
-Result solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState state2) {
+bool solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState state2, Result *result) {
     if (get_iterations_count(&state1.induction) > (i64) 2e3) {
-        return ResultUnknown;
+        *result = ResultUnknown;
+        return false;
     }
 
     MemRangeIterator iterator1 = {state1};
@@ -1100,8 +1121,10 @@ Result solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState
         while (not is_iterator_out_of_range(&iterator2)) {
             const Result cmp = cmp_memory_ranges_state(&iterator1.mem_rng_state, &iterator2.mem_rng_state);
 
-            if (cmp == ResultIntersection)
-                return ResultIntersection;
+            if (cmp == ResultIntersection) {
+                *result = ResultIntersection;
+                return true;
+            }
 
             maybe_was_at_once |= cmp == ResultUnknown;
 
@@ -1111,7 +1134,8 @@ Result solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState
         iterator_next_state(&iterator1);
     }
 
-    return maybe_was_at_once ? ResultUnknown : ResultNoIntersection;
+    *result = maybe_was_at_once ? ResultUnknown : ResultNoIntersection;
+    return true;
 }
 
 // Fast path for two monotonic address sequences.
@@ -1463,7 +1487,7 @@ static bool try_solve_unknown_affine_1d(
 }
 
 bool try_solve_affine(MemoryRangeState rng1, MemoryRangeState rng2, Result *value) {
-    SlowLinearDictionary monomes_to_coefs;
+    LognDictionary monomes_to_coefs;
     bool is_affine_form;
     i64 ind_scale1;
     i64 ind_scale2;
@@ -1609,26 +1633,42 @@ i64 size_of_list(const MemoryRangeState *state) {
     return cnt;
 }
 
-bool try_get_all_numbers(const MemoryRangeState *state1, const MemoryRangeState *state2, i64 *size, i64 **numbers) {
-    *size = size_of_list(state1) + size_of_list(state2) + 1;
-    *numbers = calloc(*size, sizeof(i64));
-    (*numbers)[*size - 1] = 0;
+bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRangeState *state2, i64 *size,
+                                i64 **numbers) {
+    i64 capacity = size_of_list(state1) + size_of_list(state2) + 1;
+    *numbers = calloc(capacity, sizeof(i64));
+
+    i64 xors = 0, prev_xors = 0, prev_prev_xors = 0;
 
     const TermNode *i = state1->ps_form.list.head;
-    i64 cnt = 0;
-    while (cnt != *size - 1) {
+    i64 iterations_count = 0;
+    *size = 0;
+    while (iterations_count != capacity - 1) {
         if (i == NULL) {
             i = state2->ps_form.list.head;
         }
 
         ValueNode *last_node = get_last_value_node(i->list_value);
-        if (not is_number(&last_node->value))
+        if (not is_number(&last_node->value)) {
+            free(*numbers);
             return false;
-        (*numbers)[cnt] = get_value_as_i64(last_node);
+        }
 
-        cnt++;
+
+        i64 v = get_value_as_i64(last_node);
+        if (iterations_count <= 1 or (xors ^ v) != prev_prev_xors) {
+            (*numbers)[*size] = v;
+            xors ^= v;
+            prev_prev_xors = prev_xors;
+            prev_xors = xors;
+            (*size)++;
+        }
+
+        iterations_count++;
         i = i->next_node;
     }
+    (*size)++;
+    (*numbers)[*size - 1] = 0;
 
     return true;
 }
@@ -1673,39 +1713,63 @@ i64 get_nearest_induction_value(const Induction *induction, const i64 v) {
     return lower;
 }
 
-bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
-    // 150 * 150 * 50 = 1'125'000
+i64 sqrt_i64(i64 x) {
+    i64 l = 0, r = x, ans = -1;
+    while (l <= r) {
+        i64 m = (l + r) / 2;
 
+        if (m * m <= x) {
+            l = m + 1;
+            ans = m;
+        } else {
+            r = m - 1;
+        }
+    }
+
+    return ans;
+}
+
+bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
     i64 size;
     i64 *numbers;
-    if (not try_get_all_numbers(&state1, &state2, &size, &numbers))
+    if (not try_get_all_unique_numbers(&state1, &state2, &size, &numbers))
         return false;
 
     i64 step = state1.induction.step;
+    i64 sz = size_of_list(&state1) + size_of_list(&state2);
+    f64 c = (f64) 400000 / (f64) sz / (f64) size / (f64) size;
+    f64 constants_step = 1 / c < 1 ? 1 : 1 / c;
+    const i64 steps_left_right = max_i64(2, sqrt_i64((i64) c));
 
-    static const i64 steps_left_right = 50;
-    for (i64 i = 0; i < size; i++) {
-        for (i64 j = 0; j < size; j++) {
-            i64 v;
+    // printf("!%ld %lf %lf %ld\n", steps_left_right, constants_step, c, size);
+    for (f64 i_f = 0; ; i_f += constants_step) {
+        i64 i = (i64) i_f;
+        if (i >= size) break;
 
-            for (i64 k = -steps_left_right; k <= steps_left_right; k++) {
-                if (try_get_yes_with_current_values(
-                    &state1, &state2,
-                    get_nearest_induction_value(&state1.induction, numbers[i] + step * k),
-                    get_nearest_induction_value(&state1.induction, numbers[j] + step * k),
-                    value
-                )) {
-                    free(numbers);
-                    return true;
-                }
-                if (try_get_yes_with_current_values(
-                    &state1, &state2,
-                    get_nearest_induction_value(&state1.induction, numbers[i] * step + step * k),
-                    get_nearest_induction_value(&state1.induction, numbers[j] * step + step * k),
-                    value
-                )) {
-                    free(numbers);
-                    return true;
+        for (f64 j_f = 0; ; j_f += constants_step) {
+            i64 j = (i64) j_f;
+            if (j >= size) break;
+
+            for (i64 k1 = -steps_left_right; k1 <= steps_left_right; k1++) {
+                for (i64 k2 = -steps_left_right; k2 <= steps_left_right; k2++) {
+                    if (try_get_yes_with_current_values(
+                        &state1, &state2,
+                        get_nearest_induction_value(&state1.induction, numbers[i] + step * k1),
+                        get_nearest_induction_value(&state1.induction, numbers[j] + step * k2),
+                        value
+                    )) {
+                        free(numbers);
+                        return true;
+                    }
+                    if (try_get_yes_with_current_values(
+                        &state1, &state2,
+                        get_nearest_induction_value(&state1.induction, numbers[i] * step + step * k1),
+                        get_nearest_induction_value(&state1.induction, numbers[j] * step + step * k2),
+                        value
+                    )) {
+                        free(numbers);
+                        return true;
+                    }
                 }
             }
         }
@@ -1726,10 +1790,11 @@ Result check_intersection(const InputData *input_data) {
         return cmp_memory_ranges_state(&state1, &state2);
 
     Result value;
-    if (try_solve_by_guessing(state1, state2, &value)) return value;
     if (try_solve_for_const(&state1, &state2, &value)) return value;
     if (try_solve_for_n(state1, state2, &value)) return value;
-    return solve_for_n_squared(state1, state2);
+    if (solve_for_n_squared(state1, state2, &value)) return value;
+    if (try_solve_by_guessing(state1, state2, &value)) return value;
+    return ResultUnknown;
 }
 
 void input_ps_form(PsForm *first_form) {

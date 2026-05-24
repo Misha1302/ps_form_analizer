@@ -1553,6 +1553,202 @@ def gen_zero_step_official(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
+
+def gen_n2_and_solver_contract_edges(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "n2_solver_contract_edges",
+        "large_unknown_scaled_unreachable_delta_maybe",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "x*i",
+                   "x*i + 2*x"),
+        "maybe",
+        "Regression for solver success/result separation: n^2 is above its exact limit, so it must not return an uninitialized result; mathematically x=0 gives yes, x=1 gives no."
+    )
+    yield Case(
+        "n2_solver_contract_edges",
+        "n2_exact_limit_square_witness_yes",
+        make_input("i", 0, 1999, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + x"),
+        "yes",
+        "Exactly 2000 effective values: the exact n^2 fallback is still allowed, and the witness i1=1,i2=0 proves yes."
+    )
+    yield Case(
+        "n2_solver_contract_edges",
+        "n2_over_limit_square_witness_yes",
+        make_input("i", 0, 2000, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + x"),
+        "yes",
+        "2001 effective values: exact n^2 fallback must not be required; witness search should still prove yes."
+    )
+    yield Case(
+        "n2_solver_contract_edges",
+        "n2_over_limit_even_odd_no",
+        make_input("i", 0, 2000, 1, 1, 1,
+                   "2*x*i*i",
+                   "2*x*i*i + 1"),
+        "no",
+        "2001 effective values: every variable-dependent part is even, so unit-size equality against +1 is impossible without n^2."
+    )
+
+
+def gen_guess_boundary_edges(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "guess_boundary_edges",
+        "guess_large_linear_delta_yes",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "x*i",
+                   "x*i + 3999*x"),
+        "yes",
+        "Witness requires a large but explicit delta: i1=3999,i2=0. This catches guessers that only probe {-1,0,1}."
+    )
+    yield Case(
+        "guess_boundary_edges",
+        "guess_large_square_delta_yes",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "x*i*i",
+                   "x*i*i + 1024*x"),
+        "yes",
+        "Witness requires i1=32,i2=0. This checks whether coefficient-derived candidates reach square witnesses."
+    )
+    yield Case(
+        "guess_boundary_edges",
+        "guess_nonzero_start_reachable_big_delta_yes",
+        make_input("i", 5, 20000, 3, 1, 1,
+                   "x*i",
+                   "x*i + 3999*x"),
+        "yes",
+        "AP start is not zero and step is 3; delta 3999 is reachable, e.g. i1=4004,i2=5."
+    )
+    yield Case(
+        "guess_boundary_edges",
+        "guess_negative_step_reachable_big_delta_yes",
+        make_input("i", 20000, 5, -3, 1, 1,
+                   "x*i",
+                   "x*i + 3999*x"),
+        "yes",
+        "Same value set as ascending by 3, but descending. A nearest-value helper must handle negative step."
+    )
+    distractors = " + ".join(f"{k}*A" for k in range(2, 52))
+    yield Case(
+        "guess_boundary_edges",
+        "guess_many_coefficients_one_real_witness_yes",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   f"{distractors} + x*i*i",
+                   f"{distractors} + x*i*i + 1024*x"),
+        "yes",
+        "Many coefficient distractors should not hide the real witness i1=32,i2=0."
+    )
+
+
+def gen_empty_and_zero_psf_edges(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "empty_zero_psf_edges",
+        "zero_vs_zero_huge_range_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "0",
+                   "0"),
+        "yes",
+        "Both PSFs simplify to an empty term list; the solver must not divide by zero in guess or rely on non-empty lists."
+    )
+    yield Case(
+        "empty_zero_psf_edges",
+        "cancel_to_zero_vs_one_huge_range_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "x - x",
+                   "1"),
+        "no",
+        "The first PSF simplifies to 0; unit-size addresses 0 and 1 are independent for all iterations."
+    )
+    yield Case(
+        "empty_zero_psf_edges",
+        "zero_factor_kills_nonlinear_unknown_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "0*x*i*i*i",
+                   "0"),
+        "yes",
+        "A zero factor must eliminate a nonlinear mixed term before any expensive or unsafe power evaluation."
+    )
+    yield Case(
+        "empty_zero_psf_edges",
+        "zero_factor_kills_nonlinear_unknown_plus_one_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "0*x*i*i*i",
+                   "1"),
+        "no",
+        "After zero-factor simplification the addresses are exactly 0 and 1."
+    )
+
+
+def gen_monotonic_threshold_edges(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "monotonic_threshold_edges",
+        "four_million_identity_yes",
+        make_input("i", 0, 3999999, 1, 1, 1,
+                   "i",
+                   "i"),
+        "yes",
+        "Exactly 4,000,000 effective values: must be handled quickly, not by quadratic fallback."
+    )
+    yield Case(
+        "monotonic_threshold_edges",
+        "four_million_plus_one_identity_yes",
+        make_input("i", 0, 4000000, 1, 1, 1,
+                   "i",
+                   "i"),
+        "yes",
+        "Just above the 4e6 monotonic limit: affine/range reasoning must still return yes, not maybe/TL."
+    )
+    yield Case(
+        "monotonic_threshold_edges",
+        "four_million_even_step_parity_no",
+        make_input("i", 0, 7999998, 2, 1, 1,
+                   "i",
+                   "i + 1"),
+        "no",
+        "4,000,000 even induction values; unit-size equality with odd offset is impossible."
+    )
+    yield Case(
+        "monotonic_threshold_edges",
+        "four_million_plus_one_even_step_parity_no",
+        make_input("i", 0, 8000000, 2, 1, 1,
+                   "i",
+                   "i + 1"),
+        "no",
+        "4,000,001 even induction values; should still be solved by modular/affine reasoning, not full scanning."
+    )
+
+
+def gen_risky_ub_sanitizer(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "risky_ub_sanitizer",
+        "int128_power_overflow_identity_single_iteration",
+        make_input("i", 2147483647, 2147483647, 1, 1, 1,
+                   "i*i*i*i*i*i*i*i",
+                   "i*i*i*i*i*i*i*i"),
+        "yes",
+        "Risky sanitizer-only case: mathematically identical, but unsafe exact __int128 exponentiation may overflow before cancellation."
+    )
+    yield Case(
+        "risky_ub_sanitizer",
+        "int128_power_overflow_zero_factor_should_cancel",
+        make_input("i", 2147483647, 2147483647, 1, 1, 1,
+                   "0*i*i*i*i*i*i*i*i",
+                   "0"),
+        "yes",
+        "Risky sanitizer-only case: zero factor should avoid/neutralize huge-power evaluation."
+    )
+    yield Case(
+        "risky_ub_sanitizer",
+        "sqrt_i64_large_guard_shape",
+        make_input("i", 0, 5000, 1, 1, 1,
+                   "2147483647*x*i*i",
+                   "2147483647*x*i*i + 2147483647*x"),
+        "yes",
+        "Risky sanitizer-oriented guess case with large coefficients; catches signed intermediate overflows in witness generation."
+    )
+
 def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
     yield Case(
         "risky_contract", "wrong_direction_empty_loop",
@@ -2209,6 +2405,10 @@ FIXED_GENERATORS: List[Generator] = [
     gen_witness_candidate_quality,
     gen_global_gcd_no_hard,
     gen_solver_order_blockers,
+    gen_n2_and_solver_contract_edges,
+    gen_guess_boundary_edges,
+    gen_empty_and_zero_psf_edges,
+    gen_monotonic_threshold_edges,
     gen_zero_step_official,
     gen_invariant_modulo_no,
     gen_factor_sign_zero,
@@ -2234,7 +2434,7 @@ RANDOM_GENERATORS: List[Generator] = [
     gen_random_near_overlap,
 ]
 
-RISKY_GENERATORS: List[Generator] = [gen_risky_contract]
+RISKY_GENERATORS: List[Generator] = [gen_risky_contract, gen_risky_ub_sanitizer]
 PERFORMANCE_GENERATORS: List[Generator] = [
     gen_tl_large_iteration_ranges,
     gen_tl_max_psf_shape,
@@ -2345,6 +2545,8 @@ def print_case_debug(case: Case, stdout: str, stderr: str,
         print("Actual: TIMEOUT")
     else:
         print(f"Return code: {returncode}")
+        if returncode is not None and returncode < 0:
+            print(f"Signal: {-returncode}")
         print(f"Stdout raw: {stdout!r}")
         if stderr:
             print(f"Stderr raw: {stderr!r}")
@@ -2597,8 +2799,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  {kind}")
         print("\nOptional groups:")
         print("  --include-tl     enables tl_iteration, tl_psf_shape, tl_affine_geometry, tl_affine_random, tl_unknown_fast")
-        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers")
-        print("  --include-risky  enables risky_contract")
+        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers, n2_solver_contract_edges, guess_boundary_edges, empty_zero_psf_edges, monotonic_threshold_edges")
+        print("  --include-risky  enables risky_contract and risky_ub_sanitizer")
         print("  --strict-output  use for final-submit checks: no debug timing or extra stdout")
         return 0
 
