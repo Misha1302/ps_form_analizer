@@ -12,7 +12,8 @@ Design goals:
   * catch normalization bugs: common invariant cancellation, commutative
     products, repeated variables, split coefficients, zero factors;
   * catch hard semantic cases: invariant*induction terms, invariant parity/modulo
-    no-cases, 50 distinct invariants, huge access sizes;
+    no-cases, step=0 clarification cases, 50 distinct invariants,
+    huge access sizes and maximum induction ranges;
   * catch robustness/performance bugs: many terms, many factors, large constants;
   * avoid relying only on hand-written examples: randomized and exhaustive-style
     exact-oracle tests are generated for invariant-free PS-forms with l/r within [-100, 100];
@@ -20,8 +21,9 @@ Design goals:
     yes/no witnesses, without treating the finite domain as a fake full oracle.
 
 Default generated inputs are intended to stay inside the normal task contract.
-Use --include-risky for extra robustness tests that may be outside the official
-input contract, such as step=0 or empty-loop-like ranges.
+The harness treats step=0 with start==end as an official clarified case.
+Use --include-risky only for extra robustness tests that may be outside the
+main statement wording, such as wrong-direction empty-loop-like ranges.
 
 Usage examples:
   python3 psf_total_harness.py ./psf
@@ -1328,13 +1330,74 @@ def gen_random_near_overlap(rng: random.Random, count: int) -> Iterator[Case]:
         )
 
 
-def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
+def gen_submission_blockers(_: random.Random, __: int) -> Iterator[Case]:
+    # These are small syntactically, but they expose the most dangerous
+    # fake-maybe pattern: returning maybe only because the solver refused to
+    # reason about many induction values. Under the task semantics, maybe is
+    # reserved for genuine dependence on unknown invariant values.
     yield Case(
-        "risky_contract", "zero_step_single_value",
+        "submission_blockers", "large_unknown_scaled_same_expression_yes",
+        make_input("i", 0, 5000, 1, 1, 1, "x*i", "x*i"),
+        "yes",
+        "For every x, choose the same iteration; identical mixed terms must conflict, even for >2000 induction values."
+    )
+    yield Case(
+        "submission_blockers", "large_unknown_scaled_square_reachable_yes",
+        make_input("i", 0, 5000, 1, 1, 1, "x*i*i", "x*i*i + x"),
+        "yes",
+        "For every x, choose i1=1 and i2=0; the square difference is exactly 1."
+    )
+    yield Case(
+        "submission_blockers", "large_unknown_scaled_even_odd_no",
+        make_input("i", 0, 5000, 1, 1, 1, "2*x*i", "2*x*i + 1"),
+        "no",
+        "The difference 2*x*(i1-i2)-1 is always odd, so unit-size equality is impossible."
+    )
+    yield Case(
+        "submission_blockers", "large_same_iteration_overlap_for_all_unknowns_yes",
+        make_input("i", 0, 5000, 1, 4, 1, "x*i", "x*i + 3"),
+        "yes",
+        "For the same iteration, the first 4-byte access always covers the second address."
+    )
+
+
+def gen_zero_step_official(_: random.Random, __: int) -> Iterator[Case]:
+    # Based on the clarification that step=0 is finite for this task.  To avoid
+    # over-encoding an ambiguous wrong-direction convention, official cases here
+    # use start==end, so the effective induction set is unambiguously {start}.
+    yield Case(
+        "zero_step", "zero_step_single_value_yes",
         make_input("i", 7, 7, 0, 1, 1, "i", "7"),
         "yes",
-        "Robustness only: avoid division by zero / infinite loop on step=0."
+        "step=0 with start==end has one effective induction value: 7."
     )
+    yield Case(
+        "zero_step", "zero_step_single_value_no",
+        make_input("i", 7, 7, 0, 1, 1, "i", "8"),
+        "no",
+        "The only effective induction value is 7; unit-size address 8 is not touched."
+    )
+    yield Case(
+        "zero_step", "zero_step_common_unknown_cancels_yes",
+        make_input("i", 7, 7, 0, 1, 1, "x + i", "x + 7"),
+        "yes",
+        "Unknown invariant x cancels; the fixed induction value proves equality."
+    )
+    yield Case(
+        "zero_step", "zero_step_unknown_shift_maybe",
+        make_input("i", 7, 7, 0, 1, 1, "i", "i + c"),
+        "maybe",
+        "c=0 gives conflict, while a large c separates the unit-size accesses."
+    )
+    yield Case(
+        "zero_step", "zero_step_parity_no",
+        make_input("i", 7, 7, 0, 1, 1, "2*x", "2*y + 1"),
+        "no",
+        "Even and odd residue classes cannot intersect, even when the induction value is fixed."
+    )
+
+
+def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
     yield Case(
         "risky_contract", "wrong_direction_empty_loop",
         make_input("i", 10, 0, 1, 1, 1, "i", "i"),
@@ -1349,6 +1412,8 @@ def gen_risky_contract(_: random.Random, __: int) -> Iterator[Case]:
 
 INT32_MIN = -2147483648
 INT32_MAX = 2147483647
+IBOUND_MIN = -2147483648
+IBOUND_MAX = 2147483648
 MAX_TERMS = 100
 MAX_FACTORS_PER_TERM = 50
 MAX_INVARIANTS = 50
@@ -1356,6 +1421,12 @@ MAX_INVARIANTS = 50
 
 def is_int32(value: int) -> bool:
     return INT32_MIN <= value <= INT32_MAX
+
+
+def is_ibound(value: int) -> bool:
+    # Clarified induction bound: start/end/step may reach +2^31, while
+    # PSF constants and memory access sizes stay signed 32-bit positive.
+    return IBOUND_MIN <= value <= IBOUND_MAX
 
 
 def split_psf_terms_for_validation(text: str) -> List[str]:
@@ -1477,6 +1548,20 @@ def validate_psf_contract(text: str, induction_var: str) -> List[str]:
     return errors
 
 
+def collect_invariant_vars_from_psf(text: str, induction_var: str) -> set[str]:
+    # This mirrors the validator tokenizer. It is deliberately conservative:
+    # unsupported tokens are ignored here because validate_psf_contract already
+    # reports them; this helper is only for the combined 50-invariant limit.
+    result: set[str] = set()
+    for term in split_psf_terms_for_validation(text):
+        factors = [part.strip() for part in term.split("*") if part.strip()]
+        for factor_index, factor in enumerate(factors):
+            token = normalize_first_factor_sign(factor, factor_index == 0)
+            if re.fullmatch(r"[A-Za-z]", token) and token != induction_var:
+                result.add(token)
+    return result
+
+
 def validate_case_contract(case: Case, allow_risky: bool) -> List[str]:
     errors: List[str] = []
     lines = case.input_text.splitlines()
@@ -1495,10 +1580,8 @@ def validate_case_contract(case: Case, allow_risky: bool) -> List[str]:
             errors.append(f"{label} is not an integer: {token!r}")
             continue
         value = int(token)
-        if not is_int32(value):
-            errors.append(f"{label}={value} is outside int32")
-    if first[3] == "0" and not allow_risky:
-        errors.append("step is zero outside risky tests")
+        if not is_ibound(value):
+            errors.append(f"{label}={value} is outside induction bound [{IBOUND_MIN}; {IBOUND_MAX}]")
 
     second = lines[1].split()
     if len(second) != 2:
@@ -1516,6 +1599,17 @@ def validate_case_contract(case: Case, allow_risky: bool) -> List[str]:
 
     errors.extend(f"line 3: {err}" for err in validate_psf_contract(lines[2], var))
     errors.extend(f"line 4: {err}" for err in validate_psf_contract(lines[3], var))
+
+    invariant_vars = (
+            collect_invariant_vars_from_psf(lines[2], var)
+            | collect_invariant_vars_from_psf(lines[3], var)
+    )
+    if len(invariant_vars) > MAX_INVARIANTS:
+        errors.append(
+            f"case uses {len(invariant_vars)} distinct invariant variables across both PSFs, "
+            f"max is {MAX_INVARIANTS}"
+        )
+
     return errors
 
 
@@ -1551,6 +1645,24 @@ def gen_tl_large_iteration_ranges(_: random.Random, __: int) -> Iterator[Case]:
         make_input("i", 2000000000, 0, -1, 1, 1, "i", "i - 1999999999"),
         "yes",
         "Huge descending loop; i1=0 and i2=1999999999 give the same address."
+    )
+    yield Case(
+        "tl_iteration", "max_effective_values_identity_yes",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1, "i", "i"),
+        "yes",
+        "Exactly 2^32 effective induction values; same-iteration equality must be proved without enumeration."
+    )
+    yield Case(
+        "tl_iteration", "ibound_plus_2_31_endpoint_reached_yes",
+        make_input("i", -2147483647, 2147483648, 1, 1, 1, "i", "2147483647"),
+        "yes",
+        "Induction end may be +2^31 by clarification; the int32 PSF constant 2147483647 is reached."
+    )
+    yield Case(
+        "tl_iteration", "max_range_even_step_parity_no",
+        make_input("i", -2147483648, 2147483646, 2, 1, 1, "i", "i + 1"),
+        "no",
+        "Both induction values are even, so a unit-size offset of 1 cannot be matched."
     )
 
 
@@ -1595,7 +1707,332 @@ def gen_tl_max_psf_shape(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
-PERFORMANCE_GENERATORS: List[Generator] = [gen_tl_large_iteration_ranges, gen_tl_max_psf_shape]
+# ---------------------------------------------------------------------------
+# Exact large affine / geometry oracle and TL generators
+# ---------------------------------------------------------------------------
+
+def fast_iteration_count(left: int, right: int, step: int) -> int:
+    if step == 0:
+        return 1 if left == right else 0
+    if step > 0 and left > right:
+        return 0
+    if step < 0 and left < right:
+        return 0
+    return abs(right - left) // abs(step) + 1
+
+
+def floor_sum_nonnegative_py(n: int, m: int, a: int, b: int) -> int:
+    """sum_{i=0}^{n-1} floor((a*i+b)/m), for n>=0, m>0, a,b>=0."""
+    assert n >= 0
+    assert m > 0
+    assert a >= 0
+    assert b >= 0
+
+    answer = 0
+    while True:
+        if a >= m:
+            answer += (n - 1) * n * (a // m) // 2
+            a %= m
+        if b >= m:
+            answer += n * (b // m)
+            b %= m
+
+        y_max = a * n + b
+        if y_max < m:
+            return answer
+
+        n = y_max // m
+        b = y_max % m
+        a, m = m, a
+
+
+def count_positive_under_line_py(a: int, b: int, n: int, t: int) -> int:
+    """Count integer points 0<=x,y<=n with a*x+b*y<=t, a,b>=0."""
+    assert a >= 0
+    assert b >= 0
+    assert n >= 0
+
+    if t < 0:
+        return 0
+    if a == 0 and b == 0:
+        return (n + 1) * (n + 1)
+    if a == 0:
+        max_y = min(n, t // b)
+        return (max_y + 1) * (n + 1)
+    if b == 0:
+        max_x = min(n, t // a)
+        return (max_x + 1) * (n + 1)
+    if t >= (a + b) * n:
+        return (n + 1) * (n + 1)
+
+    full_last_x = min(n, (t - b * n) // a)
+    full_count = max(0, full_last_x + 1)
+    result = full_count * (n + 1)
+
+    x_left = full_count
+    x_right = min(n, t // a)
+    if x_left > x_right:
+        return result
+
+    length = x_right - x_left + 1
+    result += length
+    result += floor_sum_nonnegative_py(length, b, a, t - a * x_right)
+    return result
+
+
+def count_under_line_py(c: int, p: int, q: int, t: int, min_index: int, max_index: int) -> int:
+    """Count points min_index<=x,y<=max_index with c+p*x+q*y<=t."""
+    if min_index > max_index:
+        return 0
+
+    t -= c
+    n = max_index - min_index
+
+    base = 0
+    a = p
+    b = q
+
+    if a >= 0:
+        base += a * min_index
+    else:
+        base += a * max_index
+        a = -a
+
+    if b >= 0:
+        base += b * min_index
+    else:
+        base += b * max_index
+        b = -b
+
+    return count_positive_under_line_py(a, b, n, t - base)
+
+
+def affine_strip_exists_py(c: int, p: int, q: int, left: int, right: int,
+                           min_index: int, max_index: int) -> bool:
+    if min_index > max_index:
+        return False
+    if left > right:
+        left, right = right, left
+
+    before_left = count_under_line_py(c, p, q, left - 1, min_index, max_index)
+    up_to_right = count_under_line_py(c, p, q, right, min_index, max_index)
+    return up_to_right > before_left
+
+
+def affine_expected_fast(left: int, right: int, step: int,
+                         size1: int, size2: int,
+                         c1: int, k1: int, c2: int, k2: int) -> str:
+    """Exact oracle for affine PSFs c1+k1*i and c2+k2*i on huge loops."""
+    count = fast_iteration_count(left, right, step)
+    if count <= 0:
+        return "no"
+
+    # addr1(i1)-addr2(i2) =
+    #   c1-c2 + k1*(left+step*n) - k2*(left+step*m)
+    # = c + p*n + q*m
+    c = c1 - c2 + (k1 - k2) * left
+    p = k1 * step
+    q = -k2 * step
+
+    strip_left = 1 - size1
+    strip_right = size2 - 1
+
+    return "yes" if affine_strip_exists_py(c, p, q, strip_left, strip_right, 0, count - 1) else "no"
+
+
+def affine_psf_text(var: str, const: int, coef: int, rng: random.Random) -> str:
+    return affine_expr(var, const, coef).render(rng, "mixed")
+
+
+def gen_tl_affine_geometry(rng: random.Random, __: int) -> Iterator[Case]:
+    """Hard but exactly solvable huge affine cases.
+
+    These target the geometry/floor-sum layer: the iteration space is enormous,
+    but the expected answer is computed by the same rectangle-strip math used
+    in the intended solution, not by brute force.
+    """
+
+    def emit(name: str, var: str, left: int, right: int, step: int,
+             size1: int, size2: int, c1: int, k1: int, c2: int, k2: int,
+             reason: str, common: str = "") -> Case:
+        expected = affine_expected_fast(left, right, step, size1, size2, c1, k1, c2, k2)
+        psf1 = affine_psf_text(var, c1, k1, rng)
+        psf2 = affine_psf_text(var, c2, k2, rng)
+        if common:
+            psf1 = f"{common} + {psf1}"
+            psf2 = f"{common} + {psf2}"
+        return Case(
+            "tl_affine_geometry",
+            name,
+            make_input(var, left, right, step, size1, size2, psf1, psf2),
+            expected,
+            reason + f" Exact affine-geometry oracle says {expected!r}."
+        )
+
+    fixed_specs = [
+        (
+            "huge_bounded_diophantine_yes",
+            "i", 0, 2000000000, 1, 1, 1,
+            0, 6, 2, 10,
+            "gcd allows equality and the bounded rectangle contains a witness."
+        ),
+        (
+            "huge_bounded_no_due_to_rectangle_width",
+            "i", 0, 1000000000, 1, 1, 1,
+            0, 1, 1500000000, 1,
+            "gcd allows the offset, but i1-i2 cannot reach 1.5e9 inside a 1e9-wide rectangle."
+        ),
+        (
+            "huge_bounded_yes_at_extreme_corner",
+            "i", 0, 1000000000, 1, 1, 1,
+            0, 1, 1000000000, 1,
+            "The only obvious witness is at the extreme rectangle corner."
+        ),
+        (
+            "huge_negative_step_and_negative_coefficients",
+            "i", 2000000000, 0, -2, 4, 16,
+            17, -7, 19, 11,
+            "Descending loop with both signs; catches incorrect sign normalization."
+        ),
+        (
+            "huge_cross_zero_with_large_coprime_coefficients",
+            "i", -1000000000, 1000000000, 3, 8, 16,
+            123456, -17, -76543, 29,
+            "Large range crossing zero with nontrivial coefficients."
+        ),
+        (
+            "huge_access_width_floor_sum_i128",
+            "i", 0, 2147483647, 1, 2147483647, 2147483647,
+            123, 46341, -456, -46337,
+            "Huge memory sizes and huge number of lattice points; catches int64 counting overflow."
+        ),
+        (
+            "common_invariant_cancels_then_huge_affine_yes",
+            "i", 0, 2000000000, 1, 4, 4,
+            80, 8, 160, 8,
+            "Common invariant polynomial cancels; remaining affine offset is reachable.",
+            "A + 1000*x + y*z"
+        ),
+        (
+            "common_invariant_cancels_then_huge_affine_no",
+            "i", 0, 2000000000, 1, 1, 1,
+            0, 8, 44, 8,
+            "Common invariant polynomial cancels; remaining offset is not divisible by 8.",
+            "A + 1000*x + y*z"
+        ),
+        (
+            "descending_int32_min_not_reached",
+            "i", 2147483647, -2147483648, -6, 1, 1,
+            0, 1, -2147483648, 0,
+            "Extreme descending range where the right endpoint is inside int32 but not reached."
+        ),
+        (
+            "descending_int32_min_reached",
+            "i", 2147483647, -2147483648, -5, 1, 1,
+            0, 1, -2147483648, 0,
+            "Extreme descending range where the right endpoint is exactly reached."
+        ),
+    ]
+
+    for spec in fixed_specs:
+        yield emit(*spec)
+
+
+def gen_tl_affine_random(rng: random.Random, count: int) -> Iterator[Case]:
+    """Random huge affine cases with exact O(log) geometry oracle.
+
+    The number is capped so --profile brutal remains useful without producing
+    thousands of heavyweight process launches just from this group.
+    """
+    loop_shapes = [
+        (0, 2147483647, 1),
+        (0, 2000000000, 2),
+        (-2147483648, 2147483647, 97),
+        (2147483647, -2147483648, -131),
+        (-1000000000, 1000000000, 3),
+        (2000000000, -2000000000, -7),
+    ]
+    sizes = [1, 2, 3, 4, 8, 16, 64, 4096, 2147483647]
+    produced = min(count, 120)
+
+    for index in range(produced):
+        var = rng.choice(list("ijkmnI"))
+        left, right, step = rng.choice(loop_shapes)
+        size1 = rng.choice(sizes)
+        size2 = rng.choice(sizes)
+        c1 = rng.randint(-2000000000, 2000000000)
+        c2 = rng.randint(-2000000000, 2000000000)
+        k1 = rng.randint(-100000, 100000)
+        k2 = rng.randint(-100000, 100000)
+        if k1 == 0 and k2 == 0:
+            k1 = rng.choice([-1, 1])
+
+        expected = affine_expected_fast(left, right, step, size1, size2, c1, k1, c2, k2)
+
+        # Add a cancellable invariant part in half the cases to ensure the
+        # solver does not bail out merely because unknown variables are present.
+        common = ""
+        if rng.random() < 0.5:
+            common = rng.choice([
+                "A + 2*x",
+                "x*y + 7*A",
+                "B*c + 11*y*z",
+                "p*q + A + B",
+            ])
+
+        psf1 = affine_psf_text(var, c1, k1, rng)
+        psf2 = affine_psf_text(var, c2, k2, rng)
+        if common:
+            psf1 = f"{common} + {psf1}"
+            psf2 = f"{common} + {psf2}"
+
+        yield Case(
+            "tl_affine_random",
+            f"affine_huge_random_{index:05d}",
+            make_input(var, left, right, step, size1, size2, psf1, psf2),
+            expected,
+            "Random huge affine rectangle-strip case with exact geometry oracle; "
+            f"expected {expected!r}."
+        )
+
+
+def gen_tl_unknown_fast_paths(_: random.Random, __: int) -> Iterator[Case]:
+    yield Case(
+        "tl_unknown_fast",
+        "huge_pure_unknown_shift_maybe",
+        make_input("k", 0, 2000000000, 1, 4, 4,
+                   "80 + 4*k",
+                   "c + 80 + 4*k"),
+        "maybe",
+        "Pure unknown c remains after affine parts; should be maybe without n^2 fallback."
+    )
+    yield Case(
+        "tl_unknown_fast",
+        "huge_unknown_base_maybe",
+        make_input("i", 0, 2000000000, 1, 1, 1,
+                   "i",
+                   "i + c"),
+        "maybe",
+        "Unknown c may create equality or separate the accesses; huge range catches slow fallback."
+    )
+    yield Case(
+        "tl_unknown_fast",
+        "huge_modular_unknown_no",
+        make_input("i", 0, 2000000000, 2, 1, 1,
+                   "2*x + 4*i",
+                   "2*y + 1"),
+        "no",
+        "Residue classes are always even vs odd even on a huge loop; gcd should prove no."
+    )
+
+
+PERFORMANCE_GENERATORS: List[Generator] = [
+    gen_tl_large_iteration_ranges,
+    gen_tl_max_psf_shape,
+    gen_tl_affine_geometry,
+    gen_tl_affine_random,
+    gen_tl_unknown_fast_paths,
+]
 
 
 
@@ -1614,6 +2051,8 @@ FIXED_GENERATORS: List[Generator] = [
     gen_large_constants,
     gen_nonlinear_induction,
     gen_mixed_induction_invariant,
+    gen_submission_blockers,
+    gen_zero_step_official,
     gen_invariant_modulo_no,
     gen_factor_sign_zero,
     gen_many_invariants,
@@ -1639,7 +2078,13 @@ RANDOM_GENERATORS: List[Generator] = [
 ]
 
 RISKY_GENERATORS: List[Generator] = [gen_risky_contract]
-PERFORMANCE_GENERATORS: List[Generator] = [gen_tl_large_iteration_ranges, gen_tl_max_psf_shape]
+PERFORMANCE_GENERATORS: List[Generator] = [
+    gen_tl_large_iteration_ranges,
+    gen_tl_max_psf_shape,
+    gen_tl_affine_geometry,
+    gen_tl_affine_random,
+    gen_tl_unknown_fast_paths,
+]
 
 PROFILE_RANDOM_COUNTS = {
     "smoke": 20,
@@ -1666,7 +2111,8 @@ def collect_cases(seed: int, random_count: int, include_risky: bool, include_tl:
 
 
 def run_solution(executable: str, case: Case, timeout: float,
-                 allow_stderr: bool, tl_limit: Optional[float]) -> Tuple[bool, str, str, Optional[int], str, float]:
+                 allow_stderr: bool, tl_limit: Optional[float],
+                 strict_output: bool) -> Tuple[bool, str, str, Optional[int], str, float]:
     started = time.perf_counter()
     try:
         completed = subprocess.run(
@@ -1685,7 +2131,24 @@ def run_solution(executable: str, case: Case, timeout: float,
     elapsed = time.perf_counter() - started
     stdout = completed.stdout
     stderr = completed.stderr
-    actual = stdout.strip()
+
+    if strict_output:
+        # Final-submit mode: the statement forbids any extra output, including
+        # local debug timing lines. Accept exactly one answer token.
+        actual = stdout.strip()
+        if stdout.count("\n") > 1 or actual not in {"yes", "no", "maybe"}:
+            if completed.returncode == 0:
+                return False, stdout, stderr, completed.returncode, "strict stdout check failed", elapsed
+    else:
+        # Local-debug mode: CLION_DEBUG builds may print an extra timing line
+        # after the answer: "time elapsed:  0.000123". Ignore it so the harness
+        # remains convenient during profiling.
+        answer_lines = [
+            line.strip()
+            for line in stdout.splitlines()
+            if line.strip() and not line.strip().startswith("time elapsed:")
+        ]
+        actual = answer_lines[0] if len(answer_lines) == 1 else "\n".join(answer_lines).strip()
 
     if completed.returncode != 0:
         return False, stdout, stderr, completed.returncode, "nonzero return code", elapsed
@@ -1784,22 +2247,107 @@ def validate_cases(cases: Sequence[Case], mode: str, include_risky: bool) -> boo
     return ok
 
 
+def format_duration(seconds: float) -> str:
+    if seconds < 0 or seconds != seconds:
+        return "?:??"
+
+    total_seconds = int(seconds + 0.5)
+    minutes, sec = divmod(total_seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+
+    if hours > 0:
+        return f"{hours:d}:{minutes:02d}:{sec:02d}"
+    return f"{minutes:d}:{sec:02d}"
+
+
+def format_progress_bar(done: int, total: int, width: int) -> str:
+    if total <= 0:
+        return "[" + "-" * width + "]"
+
+    done = max(0, min(done, total))
+    filled = int(width * done / total)
+    if done < total and filled >= width:
+        filled = width - 1
+
+    return "[" + "#" * filled + "." * (width - filled) + "]"
+
+
+def render_progress_line(
+        seed: int,
+        index: int,
+        total: int,
+        failed: int,
+        current_kind: str,
+        current_name: str,
+        started: float,
+        width: int,
+) -> str:
+    elapsed = time.perf_counter() - started
+    rate = index / elapsed if elapsed > 0 else 0.0
+    remaining = total - index
+    eta = remaining / rate if rate > 0 else 0.0
+    percent = 100.0 * index / total if total > 0 else 100.0
+    bar = format_progress_bar(index, total, width)
+
+    return (
+        f"seed={seed} {bar} {index}/{total} "
+        f"{percent:6.2f}% failed={failed} "
+        f"rate={rate:6.1f}/s eta={format_duration(eta)} "
+        f"current=[{current_kind}] {current_name}"
+    )
+
+
+def maybe_print_progress(
+        seed: int,
+        index: int,
+        total: int,
+        failed: int,
+        case: Case,
+        started: float,
+        args: argparse.Namespace,
+        force: bool = False,
+) -> None:
+    if args.progress == "off" or total <= 0:
+        return
+
+    should_print = force or index == 1 or index == total
+    if not should_print and args.progress_every > 0 and index % args.progress_every == 0:
+        should_print = True
+
+    if not should_print:
+        return
+
+    line = render_progress_line(
+        seed, index, total, failed, case.kind, case.name, started, args.progress_width
+    )
+
+    if args.progress == "bar" and sys.stdout.isatty():
+        terminal_width = 140
+        print("\r" + line[:terminal_width].ljust(terminal_width), end="", flush=True)
+        if force or index == total:
+            print()
+    else:
+        print(line, flush=True)
+
+
 def run_cases(executable: str, cases: Sequence[Case], args: argparse.Namespace, seed: int) -> Tuple[int, int]:
     total = len(cases)
     failed = 0
     by_kind_total: Dict[str, int] = {}
     by_kind_failed: Dict[str, int] = {}
     slowest: List[Tuple[float, str, str]] = []
+    started = time.perf_counter()
 
     for index, case in enumerate(cases, 1):
         by_kind_total[case.kind] = by_kind_total.get(case.kind, 0) + 1
         ok, stdout, stderr, returncode, fail_reason, elapsed = run_solution(
-            executable, case, args.timeout, args.allow_stderr, args.tl_limit
+            executable, case, args.timeout, args.allow_stderr, args.tl_limit, args.strict_output
         )
         slowest.append((elapsed, case.kind, case.name))
         if not ok:
             failed += 1
             by_kind_failed[case.kind] = by_kind_failed.get(case.kind, 0) + 1
+            maybe_print_progress(seed, index, total, failed, case, started, args, force=True)
             print_case_debug(case, stdout, stderr, returncode, fail_reason, elapsed)
             if args.save_fail_dir is not None:
                 args.save_fail_dir.mkdir(parents=True, exist_ok=True)
@@ -1810,12 +2358,14 @@ def run_cases(executable: str, cases: Sequence[Case], args: argparse.Namespace, 
             if args.stop_on_fail:
                 print(f"Stopped after first failure at case #{index}/{total} for seed {seed}.")
                 break
+        else:
+            maybe_print_progress(seed, index, total, failed, case, started, args)
 
     executed = sum(by_kind_total.values())
     print("=" * 96)
     print(
         f"Seed: {seed}, profile: {args.profile}, random_count_per_generator: {args.random_count_effective}, "
-        f"include_tl: {args.include_tl}, include_risky: {args.include_risky}"
+        f"include_tl: {args.include_tl}, include_risky: {args.include_risky}, strict_output: {args.strict_output}"
     )
     print(f"Total: {executed}, passed: {executed - failed}, failed: {failed}")
     print("By generator:")
@@ -1827,7 +2377,6 @@ def run_cases(executable: str, cases: Sequence[Case], args: argparse.Namespace, 
         for elapsed, kind, name in sorted(slowest, reverse=True)[:args.show_slowest]:
             print(f"  {elapsed:8.4f}s  [{kind}] {name}")
     return failed, executed
-
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Total PS-form task test harness")
@@ -1856,12 +2405,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Include robustness tests that may be outside the official input contract")
     parser.add_argument("--allow-stderr", action="store_true",
                         help="Do not fail if the program writes to stderr")
+    parser.add_argument("--strict-output", action="store_true",
+                        help="Fail on any extra stdout lines, including local 'time elapsed:' debug output")
     parser.add_argument("--shuffle", action="store_true",
                         help="Shuffle test execution order after generation")
     parser.add_argument("--validate-contract", choices=["off", "warn", "fail"], default="warn",
                         help="Validate generated tests against the task contract")
     parser.add_argument("--show-slowest", type=int, default=10,
                         help="Number of slowest cases to print in the summary")
+    parser.add_argument("--progress", choices=["bar", "line", "off"], default="bar",
+                        help="Show progress while running tests")
+    parser.add_argument("--progress-every", type=int, default=100,
+                        help="Refresh progress every N cases; use 1 for every case, 0 for only first/last/failures")
+    parser.add_argument("--progress-width", type=int, default=32,
+                        help="Width of the progress bar")
     parser.add_argument("--list-generators", action="store_true", help="List available generator kinds and exit")
     args = parser.parse_args(argv)
 
@@ -1882,8 +2439,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for kind in available_kinds:
             print(f"  {kind}")
         print("\nOptional groups:")
-        print("  --include-tl     enables tl_iteration and tl_psf_shape")
+        print("  --include-tl     enables tl_iteration, tl_psf_shape, tl_affine_geometry, tl_affine_random, tl_unknown_fast")
         print("  --include-risky  enables risky_contract")
+        print("  --strict-output  use for final-submit checks: no debug timing or extra stdout")
         return 0
 
     total_failed = 0

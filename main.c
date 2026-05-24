@@ -196,6 +196,14 @@ i64 min_i64(i64 a, i64 b) {
     return a < b ? a : b;
 }
 
+i128 min_i128(i128 a, i128 b) {
+    return a < b ? a : b;
+}
+
+i128 max_i128(i128 a, i128 b) {
+    return a > b ? a : b;
+}
+
 i128 abs_i128(i128 a) {
     return a < 0 ? -a : a;
 }
@@ -748,8 +756,8 @@ i64 get_iterations_count(const Induction *induction) {
     i64 end = induction->end;
     i64 step = induction->step;
 
-    if (start < end && step < 0) return 0;
-    if (start > end && step > 0) return 0;
+    if (start < end and step < 0) return 0;
+    if (start > end and step > 0) return 0;
 
     i64 distance = abs_i64(end - start);
     i64 step_abs = abs_i64(step);
@@ -938,9 +946,16 @@ void get_sub_monomes_info_for_common_induction(
     SlowLinearDictionary *monomes_to_coefs,
     bool *is_affine_form,
     i64 *induction_scale1,
-    i64 *induction_scale2
+    i64 *induction_scale2,
+    bool *has_unknown_coef,
+    i64 *free_coef,
+    i128 *unknown_g
 ) {
-    induction_scale1 = 0, induction_scale2 = 0;
+    *unknown_g = 0;
+    *free_coef = 0;
+    *is_affine_form = true;
+    *has_unknown_coef = false;
+    *induction_scale1 = 0, *induction_scale2 = 0;
     *monomes_to_coefs = (SlowLinearDictionary){NULL,NULL, 0, 0};
 
     const MemoryRangeState *cur_rng = rng1;
@@ -958,7 +973,7 @@ void get_sub_monomes_info_for_common_induction(
             *is_affine_form = false;
         }
         if (info.induction_power == 1)
-            *(cur_rng == rng1 ? &induction_scale1 : &induction_scale2) += info.scalar;
+            *(cur_rng == rng1 ? induction_scale1 : induction_scale2) += info.scalar;
 
         i64 i_hash = calc_vars_hash_of_values(i->list_value, false, '\0');
 
@@ -972,77 +987,43 @@ void get_sub_monomes_info_for_common_induction(
 
         i = i->next_node;
     }
-    *is_affine_form = true;
+
+    i64 ind1_hash = i64_to_rand(rng1->induction.induction_name);
+    i64 ind2_hash = i64_to_rand(rng2->induction.induction_name);
+
+    for (i64 j = 0; j < monomes_to_coefs->count; j++) {
+        if (monomes_to_coefs->keys[j] != 0
+            and monomes_to_coefs->keys[j] != ind1_hash
+            and monomes_to_coefs->keys[j] != ind2_hash
+            and monomes_to_coefs->values[j] != 0
+        ) {
+            *has_unknown_coef = true;
+            *unknown_g = gcd(*unknown_g, monomes_to_coefs->values[j]);
+        }
+
+        if (monomes_to_coefs->keys[j] == 0)
+            *free_coef = monomes_to_coefs->values[j];
+    }
 }
 
 // Tries to evaluate rng1 - rng2 after substituting current induction values.
 // If all symbolic monomials cancel out, success is set to true and the function
 // returns the numeric difference.
 // Otherwise, success is false: the exact difference still depends on unknown variables.
-i64 try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rng2, bool *success) {
+bool try_evaluate_number(const MemoryRangeState *rng1, const MemoryRangeState *rng2, i64 *value) {
     SlowLinearDictionary monomes_to_coefs;
     get_sub_monomes_info_for_current_induction(rng1, rng2, &monomes_to_coefs);
 
     const i64 free_coef_hash = 0;
 
-    i64 result = get_or_default_from_dict(&monomes_to_coefs, free_coef_hash);
+    *value = get_or_default_from_dict(&monomes_to_coefs, free_coef_hash);
     for (i64 j = 0; j < monomes_to_coefs.count; j++)
         if (monomes_to_coefs.keys[j] != free_coef_hash and monomes_to_coefs.values[j] != 0) {
-            *success = false;
             free_dict(&monomes_to_coefs);
-            return result;
-        }
-
-    *success = true;
-    free_dict(&monomes_to_coefs);
-    return result;
-}
-
-
-Result solve_bounded_affine_2d(i128 c, i128 p, i128 q, i128 l, i128 r, i128 min_ind_v, i128 max_ind_v) {
-}
-
-bool try_gcd_analyze_for_unknown_induction(const MemoryRangeState *rng1, const MemoryRangeState *rng2, Result *value) {
-    SlowLinearDictionary monomes_to_coefs = {NULL,NULL, 0, 0};
-    bool is_affine_form;
-    i64 induction_scale1, induction_scale2;
-    get_sub_monomes_info_for_common_induction(
-        rng1,
-        rng2,
-        &monomes_to_coefs,
-        &is_affine_form,
-        &induction_scale1,
-        &induction_scale2
-    );
-
-    *value = ResultUnknown;
-    if (not is_affine_form) {
-        return false;
-    }
-
-    i64 constant = 0;
-    for (i64 i = 0; i < monomes_to_coefs.count; i++) {
-        if (monomes_to_coefs.keys[i] == 0) {
-            constant = monomes_to_coefs.values[i];
-            continue;
-        }
-        if (monomes_to_coefs.values[i] != 0)
             return false;
-    }
+        }
 
-
-    const i128 c =
-            constant
-            + induction_scale1 * rng1->induction.start
-            + induction_scale2 * rng2->induction.start;
-
-    const i128 p = induction_scale1 * rng1->induction.step;
-    const i128 q = induction_scale2 * rng2->induction.step;
-
-    const i128 l = 1 - rng1->ps_form.mem_op_size;
-    const i128 r = rng2->ps_form.mem_op_size - 1;
-
-    *value = solve_bounded_affine_2d(c, p, q, l, r, rng1->induction.start, get_last_induction_value(&rng1->induction));
+    free_dict(&monomes_to_coefs);
     return true;
 }
 
@@ -1063,10 +1044,9 @@ MonotonicInfo get_monotonic_info(const MemoryRangeState *state) {
 
         if (is_iterator_out_of_range(&iterator2)) break;
 
-        bool success;
-        i64 v = try_evaluate_number(&iterator2.mem_rng_state, &iterator1.mem_rng_state, &success);
-
-        if (not success) return MonotonicUnknownOrNo;
+        i64 v;
+        if (not try_evaluate_number(&iterator2.mem_rng_state, &iterator1.mem_rng_state, &v))
+            return MonotonicUnknownOrNo;
         if (v < 0 and sign > 0) return MonotonicUnknownOrNo;
         if (v > 0 and sign < 0) return MonotonicUnknownOrNo;
         sign = v == 0 ? sign : v < 0 ? -1 : 1;
@@ -1079,10 +1059,8 @@ MonotonicInfo get_monotonic_info(const MemoryRangeState *state) {
 
 // ------------------------ Solvers ------------------------
 Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
-    bool success;
-    i64 v = try_evaluate_number(rng1, rng2, &success);
-
-    if (success) {
+    i64 v;
+    if (try_evaluate_number(rng1, rng2, &v)) {
         i64 l = 1 - rng1->ps_form.mem_op_size;
         i64 r = rng2->ps_form.mem_op_size - 1;
         return l <= v and v <= r ? ResultIntersection : ResultNoIntersection;
@@ -1140,14 +1118,12 @@ Result try_solve_two_pointer_fast(const MemoryRangeState *state1, const MemoryRa
 
     *success = true;
     while (not is_sorted_iterator_out_of_range(&it1) and not is_sorted_iterator_out_of_range(&it2)) {
-        bool is_num;
-        i64 delta = try_evaluate_number(&it1.iterator.mem_rng_state, &it2.iterator.mem_rng_state, &is_num);
-        // TODO: add gcd analyze
-        if (not is_num) {
+        i64 delta;
+
+        if (not try_evaluate_number(&it1.iterator.mem_rng_state, &it2.iterator.mem_rng_state, &delta)) {
             *success = false;
             return ResultUnknown;
         }
-        assert(is_num);
 
         const Result cmp = cmp_memory_ranges_state(&it1.iterator.mem_rng_state, &it2.iterator.mem_rng_state);
         if (cmp == ResultIntersection) return ResultIntersection;
@@ -1182,22 +1158,435 @@ bool try_solve_for_n(const MemoryRangeState state1, const MemoryRangeState state
     return false;
 }
 
-bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
-    return try_gcd_analyze_for_unknown_induction(state1, state2, value);
+// Computes sum_{k = 0}^{n-1} floor((a * k + b) / m).
+i128 calc_floor_sum(i128 n, i128 m, i128 a, i128 b) {
+    assert(n >= 0);
+    assert(m > 0);
+    assert(a >= 0);
+    assert(b >= 0);
+
+    i128 result = 0;
+
+    while (true) {
+        if (a >= m) {
+            result += (a / m) * n * (n - 1) / 2;
+            a %= m;
+        }
+
+        if (b >= m) {
+            result += (b / m) * n;
+            b %= m;
+        }
+
+        i128 y_max = a * n + b;
+
+        if (y_max < m) {
+            break;
+        }
+
+        n = y_max / m;
+        b = y_max % m;
+
+        swap_i128(&m, &a);
+    }
+
+    return result;
 }
 
-// bool try_solve_for_affine(const MemoryRangeState *rng1, const MemoryRangeState *rng2, Result *value) {
-//     SlowLinearDictionary monomes_to_coefs;
-//     get_sub_monomes_info(rng1, rng2, &monomes_to_coefs);
+// Counts pairs (x, y):
+// 0 <= x < x_count
+// 0 <= y < y_count
+// a + b * x + c * y <= limit
+i128 count_affine_le(
+    i128 a,
+    i128 b,
+    i128 c,
+    i128 x_count,
+    i128 y_count,
+    i128 limit
+) {
+    assert(x_count >= 0);
+    assert(y_count >= 0);
+
+    if (x_count == 0 or y_count == 0) {
+        return 0;
+    }
+
+    // Normalize b to be non-negative:
+    // b * x, x in [0; x_count - 1]
+    // If b < 0, substitute x = x_count - 1 - x'.
+    if (b < 0) {
+        a += b * (x_count - 1);
+        b = -b;
+    }
+
+    // Normalize c to be non-negative:
+    // c * y, y in [0; y_count - 1]
+    // If c < 0, substitute y = y_count - 1 - y'.
+    if (c < 0) {
+        a += c * (y_count - 1);
+        c = -c;
+    }
+
+    i128 s = limit - a;
+
+    if (s < 0) {
+        return 0;
+    }
+
+    if (b == 0 and c == 0) {
+        return x_count * y_count;
+    }
+
+    if (b == 0) {
+        i128 y_ok = s / c + 1;
+        y_ok = min_i128(y_ok, y_count);
+        return x_count * y_ok;
+    }
+
+    if (c == 0) {
+        i128 x_ok = s / b + 1;
+        x_ok = min_i128(x_ok, x_count);
+        return x_ok * y_count;
+    }
+
+    i128 max_value = b * (x_count - 1) + c * (y_count - 1);
+
+    if (max_value <= s) {
+        return x_count * y_count;
+    }
+
+    // Last x where at least y = 0 is possible:
+    // b * x <= s
+    i128 x_last = min_i128(x_count - 1, s / b);
+
+    if (x_last < 0) {
+        return 0;
+    }
+
+    // Last x where all y are possible:
+    // b * x + c * (y_count - 1) <= s
+    i128 full_last = -1;
+
+    if (s >= c * (y_count - 1)) {
+        full_last = min_i128(x_last, (s - c * (y_count - 1)) / b);
+    }
+
+    i128 result = 0;
+
+    if (full_last >= 0) {
+        result += (full_last + 1) * y_count;
+    }
+
+    i128 partial_left = full_last + 1;
+    i128 partial_right = x_last;
+
+    if (partial_left > partial_right) {
+        return result;
+    }
+
+    i128 partial_count = partial_right - partial_left + 1;
+
+    // For x in [partial_left; partial_right]:
+    //
+    // count_y(x) = floor((s - b * x) / c) + 1
+    //
+    // This has a negative coefficient by x.
+    // Reverse x inside this segment:
+    //
+    // x = partial_right - t
+    //
+    // Then:
+    //
+    // s - b * x = s - b * partial_right + b * t
+    //
+    // Now coefficient near t is positive, so floor_sum applies.
+    i128 base = s - b * partial_right;
+
+    result += partial_count;
+    result += calc_floor_sum(partial_count, c, b, base);
+
+    return result;
+}
+
+// TODO ПОНЯТЬ ЧТО ЭТО ЗА ХУЙНЯ
+// Counts t in [0; n - 1] such that:
+// (a * t + b) mod m <= limit.
 //
-//     i64 g =
-// }
+// Requirements:
+// n >= 0
+// m > 0
+// 0 <= a < m
+// 0 <= b < m
+// 0 <= limit < m
+static i128 count_mod_le(i128 n, i128 m, i128 a, i128 b, i128 limit) {
+    assert(n >= 0);
+    assert(m > 0);
+    assert(0 <= a and a < m);
+    assert(0 <= b and b < m);
+    assert(0 <= limit and limit < m);
+
+    // For x = a*t + b:
+    //
+    // floor((x + m - 1 - limit) / m) - floor(x / m)
+    //
+    // equals 1 iff x mod m > limit.
+    i128 greater_count =
+            calc_floor_sum(n, m, a, b + m - 1 - limit)
+            - calc_floor_sum(n, m, a, b);
+
+    return n - greater_count;
+}
+
+// Counts t in [0; n - 1] such that:
+// residue_left <= (a*t + b) mod m <= residue_right.
+//
+// Requirements:
+// 0 <= residue_left <= residue_right < m
+static i128 count_mod_in_plain_interval(
+    i128 n,
+    i128 m,
+    i128 a,
+    i128 b,
+    i128 residue_left,
+    i128 residue_right
+) {
+    assert(0 <= residue_left);
+    assert(residue_left <= residue_right);
+    assert(residue_right < m);
+
+    i128 right_count = count_mod_le(n, m, a, b, residue_right);
+
+    if (residue_left == 0) {
+        return right_count;
+    }
+
+    return right_count - count_mod_le(n, m, a, b, residue_left - 1);
+}
+
+// Solves the case:
+//
+// D(t) = a + k*t + unknown_part
+//
+// where unknown_part can only change D by multiples of unknown_g.
+//
+// Returns true because this function gives a conservative complete answer
+// for this 1D residue abstraction:
+// - ResultNoIntersection if no t can hit the required residue interval;
+// - ResultUnknown if at least one t is residue-compatible.
+//
+// It never returns ResultIntersection because unknown invariant variables
+// prevent proving an actual intersection.
+static bool try_solve_unknown_affine_1d(
+    i128 a,
+    i128 k,
+    i128 n,
+    i128 unknown_g,
+    i128 left,
+    i128 right,
+    Result *value
+) {
+    assert(value != NULL);
+    assert(n >= 0);
+
+    if (n == 0) {
+        *value = ResultNoIntersection;
+        return true;
+    }
+
+    unknown_g = abs_i128(unknown_g);
+
+    if (unknown_g == 0) {
+        return false;
+    }
+
+    // If the interval length covers all residues modulo unknown_g,
+    // then some unknown multiple is residue-compatible for every t.
+    i128 width = right - left + 1;
+
+    if (width >= unknown_g) {
+        *value = ResultUnknown;
+        return true;
+    }
+
+    i128 m = unknown_g;
+    i128 step_mod = pos_mod(k, m);
+    i128 base_mod = pos_mod(a, m);
+
+    i128 residue_left = pos_mod(left, m);
+    i128 residue_right = pos_mod(right, m);
+
+    i128 compatible_count = 0;
+
+    if (residue_left <= residue_right) {
+        compatible_count = count_mod_in_plain_interval(
+            n,
+            m,
+            step_mod,
+            base_mod,
+            residue_left,
+            residue_right
+        );
+    } else {
+        // Wrapped interval modulo m:
+        // [residue_left; m - 1] U [0; residue_right]
+        compatible_count =
+                count_mod_in_plain_interval(
+                    n,
+                    m,
+                    step_mod,
+                    base_mod,
+                    residue_left,
+                    m - 1
+                )
+                +
+                count_mod_in_plain_interval(
+                    n,
+                    m,
+                    step_mod,
+                    base_mod,
+                    0,
+                    residue_right
+                );
+    }
+
+    *value = compatible_count > 0 ? ResultUnknown : ResultNoIntersection;
+    return true;
+}
+
+bool try_solve_affine(MemoryRangeState rng1, MemoryRangeState rng2, Result *value) {
+    SlowLinearDictionary monomes_to_coefs;
+    bool is_affine_form;
+    i64 ind_scale1;
+    i64 ind_scale2;
+    bool has_unknown_coef;
+    i64 free_coef;
+    i128 unknown_g;
+    get_sub_monomes_info_for_common_induction(
+        &rng1,
+        &rng2,
+        &monomes_to_coefs,
+        &is_affine_form,
+        &ind_scale1,
+        &ind_scale2,
+        &has_unknown_coef,
+        &free_coef,
+        &unknown_g
+    );
+    free_dict(&monomes_to_coefs);
+
+    if (not is_affine_form)
+        return false;
+
+    i128 n = get_iterations_count(&rng1.induction);
+    if (n == 0) {
+        *value = ResultNoIntersection;
+        return true;
+    }
+
+    i128 A = (i128) free_coef
+             + (i128) ind_scale1 * (i128) rng1.induction.start
+             - (i128) ind_scale2 * (i128) rng2.induction.start;
+
+    i128 B = (i128) ind_scale1 * (i128) rng1.induction.step;
+    i128 C = -(i128) ind_scale2 * (i128) rng2.induction.step;
+
+    i128 left = 1 - (i128) rng1.ps_form.mem_op_size;
+    i128 right = (i128) rng2.ps_form.mem_op_size - 1;
+
+    i128 common_g = gcd(unknown_g, gcd(B, C));
+    if (common_g != 0 && !has_modulo_in_range(A, common_g, left, right)) {
+        *value = ResultNoIntersection;
+        return true;
+    }
+
+    if (has_unknown_coef) {
+        if (B == 0 and C == 0) {
+            rng1.current_induction_value = rng1.induction.start;
+            rng2.current_induction_value = rng2.induction.start;
+            *value = gcd_analyze_for_current_induction(&rng1, &rng2);
+            return true;
+        }
+
+        if (B == 0)
+            return try_solve_unknown_affine_1d(A, C, n, unknown_g, left, right, value);
+
+        if (C == 0)
+            return try_solve_unknown_affine_1d(A, B, n, unknown_g, left, right, value);
+
+        *value = ResultUnknown;
+        return true;
+    }
+
+    i128 count_right = count_affine_le(A, B, C, n, n, right);
+    i128 count_left = count_affine_le(A, B, C, n, n, left - 1);
+
+    *value = count_right - count_left > 0 ? ResultIntersection : ResultNoIntersection;
+    return true;
+}
+
+bool try_get_mem_range(MemoryRangeState rng, i128 *l1, i128 *r1) {
+    TermNode *i = rng.ps_form.list.head;
+    i128 minv = 0, maxv = 0;
+
+    i64 min_ind_v = rng.induction.start, max_ind_v = get_last_induction_value(&rng.induction);
+    if (min_ind_v > max_ind_v) swap_i64(&min_ind_v, &max_ind_v);
+
+    i64 nearest_to_abs_zero =
+            min_ind_v <= 0 and 0 <= max_ind_v
+                ? 0
+                : min_i64(abs_i64(min_ind_v), abs_i64(max_ind_v));
+
+    while (i != NULL) {
+        TermInfo info = get_term_info(i, rng.induction.induction_name);
+        if (info.has_unknown) return false;
+
+        i64 base_to_power_to_max = 0, base_to_power_to_min = 0;
+        if (info.induction_power % 2 == 0) {
+            base_to_power_to_min = nearest_to_abs_zero;
+            base_to_power_to_max = max_i64(abs_i64(min_ind_v), abs_i64(max_ind_v));
+        } else {
+            base_to_power_to_min = min_ind_v;
+            base_to_power_to_max = max_ind_v;
+        }
+
+        if (info.scalar >= 0) {
+            minv += (i128) info.scalar * pow_i64_to_i128(base_to_power_to_min, info.induction_power);
+            maxv += (i128) info.scalar * pow_i64_to_i128(base_to_power_to_max, info.induction_power);
+        } else {
+            minv += (i128) info.scalar * pow_i64_to_i128(base_to_power_to_max, info.induction_power);
+            maxv += (i128) info.scalar * pow_i64_to_i128(base_to_power_to_min, info.induction_power);
+        }
+
+        i = i->next_node;
+    }
+
+    assert(minv <= maxv);
+    *l1 = minv, *r1 = maxv + rng.ps_form.mem_op_size - 1;
+    return true;
+}
+
+bool try_prove_disjoint_by_numeric_range(
+    const MemoryRangeState *state1,
+    const MemoryRangeState *state2,
+    Result *result
+) {
+    i128 l1, r1, l2, r2;
+    if (not try_get_mem_range(*state1, &l1, &r1)) return false;
+    if (not try_get_mem_range(*state2, &l2, &r2)) return false;
+
+    if (r1 < l2 or r2 < l1) {
+        *result = ResultNoIntersection;
+        return true;
+    }
+    return false;
+}
 
 bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
-    if (try_solve_by_common_gcd(state1, state2, value))
+    if (try_prove_disjoint_by_numeric_range(state1, state2, value))
         return true;
 
-    return false;
+    return try_solve_affine(*state1, *state2, value);
 }
 
 Result check_intersection(const InputData *input_data) {
@@ -1222,7 +1611,8 @@ void input_ps_form(PsForm *first_form) {
 
     getline(&ps_form_1_str.data, &capacity, stdin);
 
-    ps_form_1_str.len = (i64) strlen(ps_form_1_str.data) - 1;
+    ps_form_1_str.len = (i64) strlen(ps_form_1_str.data);
+    if (ps_form_1_str.data[ps_form_1_str.len - 1] == '\n') ps_form_1_str.len--;
     ps_form_1_str.data[ps_form_1_str.len] = '\0';
 
     remove_spaces(&ps_form_1_str);
