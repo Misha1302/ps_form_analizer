@@ -259,47 +259,6 @@ bool has_modulo_in_range(i128 offset, i128 mod, i128 l, i128 r) {
     return first_left <= r;
 }
 
-typedef struct ExtendedGcdResult {
-    i128 Gcd;
-    i128 X;
-    i128 Y;
-} ExtendedGcdResult;
-
-static ExtendedGcdResult extended_gcd(const i128 a, const i128 b) {
-    i128 old_r = a;
-    i128 r = b;
-
-    i128 old_x = 1;
-    i128 x = 0;
-
-    i128 old_y = 0;
-    i128 y = 1;
-
-    while (r != 0) {
-        i128 q = old_r / r;
-
-        i128 next_r = old_r - q * r;
-        old_r = r;
-        r = next_r;
-
-        i128 next_x = old_x - q * x;
-        old_x = x;
-        x = next_x;
-
-        i128 next_y = old_y - q * y;
-        old_y = y;
-        y = next_y;
-    }
-
-    if (old_r < 0) {
-        old_r = -old_r;
-        old_x = -old_x;
-        old_y = -old_y;
-    }
-
-    return (ExtendedGcdResult){old_r, old_x, old_y};
-}
-
 // ------------------------ Random ------------------------
 i64 get_rand64() {
     return ((i64) rand() << 32) | (i64) rand(); // NOLINT(*-msc50-cpp)
@@ -312,6 +271,13 @@ static u64 splitmix64(u64 x) {
     x = x ^ (x >> 31);
 
     return x;
+}
+
+static u64 hash_pair_i64(i64 a, i64 b) {
+    u64 x = splitmix64((u64) a);
+    u64 y = splitmix64((u64) b);
+
+    return splitmix64(x ^ (y + 0x9E3779B97F4A7C15ull + (x << 6) + (x >> 2)));
 }
 
 i64 i64_to_rand(const i64 value) {
@@ -361,6 +327,17 @@ i64 get_value_as_i64(const ValueNode *node) {
     return node->value.int_value;
 }
 
+i64 size_of_list(const MemoryRangeState *state) {
+    const TermNode *i = state->ps_form.list.head;
+    i64 cnt = 0;
+
+    while (i != NULL) {
+        cnt++;
+        i = i->next_node;
+    }
+
+    return cnt;
+}
 
 ValueNode *get_last_value_node(const LinkedListOfValues *values) {
     ValueNode *cur = values->head;
@@ -912,7 +889,7 @@ void arithmetic_add_to_dict(LognDictionary *dict, const i64 key, const i64 value
 // D = addr1 - addr2, so lets sub by addr2
 // => D in [1 - s1, s2 - 1] => yes/maybe
 Result gcd_analyze_for_current_induction(const MemoryRangeState *rng1, const MemoryRangeState *rng2) {
-    PsFormDiff diff = {0,false, 0};
+    PsFormDiff diff = {0};
     add_ps_form_to_difference_for_current_induction(&rng1->ps_form, &diff, rng1->induction.induction_name,
                                                     rng1->current_induction_value, 1);
     add_ps_form_to_difference_for_current_induction(&rng2->ps_form, &diff, rng2->induction.induction_name,
@@ -1108,7 +1085,12 @@ Result cmp_memory_ranges_state(const MemoryRangeState *rng1, const MemoryRangeSt
 // cnt(yes) == 0 and cnt(no) != total ==>
 // cnt(maybe) != 0                          ==> ResultUnknown
 bool solve_for_n_squared(const MemoryRangeState state1, const MemoryRangeState state2, Result *result) {
-    if (get_iterations_count(&state1.induction) > (i64) 2e3) {
+    i64 cnt = get_iterations_count(&state1.induction);
+    i64 sz1 = size_of_list(&state1);
+    i64 sz2 = size_of_list(&state2);
+    f64 c = (f64) 2200 / (f64) cnt / (f64) sz1 / (f64) sz2;
+
+    if (c < 1) {
         *result = ResultUnknown;
         return false;
     }
@@ -1172,7 +1154,13 @@ Result try_solve_two_pointer_fast(const MemoryRangeState *state1, const MemoryRa
 }
 
 bool try_solve_for_n(const MemoryRangeState state1, const MemoryRangeState state2, Result *value) {
-    if (get_iterations_count(&state1.induction) > (i64) 4e6) {
+    i64 cnt = get_iterations_count(&state1.induction);
+    i64 sz1 = size_of_list(&state1);
+    i64 sz2 = size_of_list(&state2);
+
+    f64 c = 1e7 / (f64) cnt / (f64) sz1 / (f64) sz2;
+    // printf("%lf\n", c);
+    if (c < 1) {
         *value = ResultUnknown;
         return false;
     }
@@ -1614,23 +1602,41 @@ bool try_prove_disjoint_by_numeric_range(
     return false;
 }
 
+bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeState *state2,
+                             Result *value) {
+    PsFormDiff diff = {0};
+    add_ps_form_to_difference_for_unknown_induction(&state1->ps_form, &diff, &state1->induction, 1);
+    add_ps_form_to_difference_for_unknown_induction(&state2->ps_form, &diff, &state2->induction, -1);
+
+    i128 left = 1 - (i128) state1->ps_form.mem_op_size;
+    i128 right = (i128) state2->ps_form.mem_op_size - 1;
+
+    if (not diff.has_unknown) {
+        *value = left <= diff.free_coefficient && diff.free_coefficient <= right
+                     ? ResultIntersection
+                     : ResultNoIntersection;
+        return true;
+    }
+
+    if (diff.g == 0)
+        return false;
+
+    if (not has_modulo_in_range(diff.free_coefficient, diff.g, left, right)) {
+        *value = ResultNoIntersection;
+        return true;
+    }
+
+    return false;
+}
+
 bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
     if (try_prove_disjoint_by_numeric_range(state1, state2, value))
         return true;
 
+    if (try_solve_by_common_gcd(state1, state2, value))
+        return true;
+
     return try_solve_affine(*state1, *state2, value);
-}
-
-i64 size_of_list(const MemoryRangeState *state) {
-    const TermNode *i = state->ps_form.list.head;
-    i64 cnt = 0;
-
-    while (i != NULL) {
-        cnt++;
-        i = i->next_node;
-    }
-
-    return cnt;
 }
 
 bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRangeState *state2, i64 *size,
@@ -1674,17 +1680,30 @@ bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRang
 }
 
 bool try_get_yes_with_current_values(MemoryRangeState *state1, MemoryRangeState *state2, i64 num1, i64 num2,
-                                     Result *value) {
+                                     Result *value, LognDictionary *mem) {
+    i64 hash = (i64) hash_pair_i64(num1, num2);
+    bool found;
+    i64 index = get_index_in_dict(mem, hash, &found);
+    if (found) {
+        i64 v = mem->values[index];
+        if (v < 0) return false;
+
+        *value = v;
+        return true;
+    }
+
     state1->current_induction_value = num1, state2->current_induction_value = num2;
     i64 v;
     i64 l = 1 - state1->ps_form.mem_op_size;
     i64 r = state2->ps_form.mem_op_size - 1;
     if (try_evaluate_number(state1, state2, &v))
         if (l <= v and v <= r) {
+            set_or_insert_to_dict_by_index(mem, hash, ResultIntersection, found, index);
             *value = ResultIntersection;
             return true;
         }
 
+    set_or_insert_to_dict_by_index(mem, hash, -1, found, index);
     return false;
 }
 
@@ -1714,6 +1733,8 @@ i64 get_nearest_induction_value(const Induction *induction, const i64 v) {
 }
 
 i64 sqrt_i64(i64 x) {
+    x = abs_i64(x);
+
     i64 l = 0, r = x, ans = -1;
     while (l <= r) {
         i64 m = (l + r) / 2;
@@ -1737,9 +1758,11 @@ bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Res
 
     i64 step = state1.induction.step;
     i64 sz = size_of_list(&state1) + size_of_list(&state2);
-    f64 c = (f64) 400000 / (f64) sz / (f64) size / (f64) size;
+    f64 c = (f64) 100000 / (f64) sz / (f64) size / (f64) size;
     f64 constants_step = 1 / c < 1 ? 1 : 1 / c;
     const i64 steps_left_right = max_i64(2, sqrt_i64((i64) c));
+
+    LognDictionary mem = {NULL,NULL, 0, 0};
 
     // printf("!%ld %lf %lf %ld\n", steps_left_right, constants_step, c, size);
     for (f64 i_f = 0; ; i_f += constants_step) {
@@ -1756,18 +1779,35 @@ bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Res
                         &state1, &state2,
                         get_nearest_induction_value(&state1.induction, numbers[i] + step * k1),
                         get_nearest_induction_value(&state1.induction, numbers[j] + step * k2),
-                        value
+                        value,
+                        &mem
                     )) {
                         free(numbers);
+                        free_dict(&mem);
                         return true;
                     }
+
                     if (try_get_yes_with_current_values(
                         &state1, &state2,
                         get_nearest_induction_value(&state1.induction, numbers[i] * step + step * k1),
                         get_nearest_induction_value(&state1.induction, numbers[j] * step + step * k2),
-                        value
+                        value,
+                        &mem
                     )) {
                         free(numbers);
+                        free_dict(&mem);
+                        return true;
+                    }
+
+                    if (try_get_yes_with_current_values(
+                        &state1, &state2,
+                        get_nearest_induction_value(&state1.induction, sqrt_i64(numbers[i]) + step * k1),
+                        get_nearest_induction_value(&state1.induction, sqrt_i64(numbers[j]) + step * k2),
+                        value,
+                        &mem
+                    )) {
+                        free(numbers);
+                        free_dict(&mem);
                         return true;
                     }
                 }
@@ -1775,6 +1815,7 @@ bool try_solve_by_guessing(MemoryRangeState state1, MemoryRangeState state2, Res
         }
     }
 
+    free_dict(&mem);
     free(numbers);
     return false;
 }
