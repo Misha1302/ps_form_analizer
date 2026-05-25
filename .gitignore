@@ -52,3 +52,9 @@ Mkfile.old
 dkms.conf
 /.idea
 /failed_cases
+/failed_asan
+/failed_tl
+/slow_cases
+psf_O2
+psf_asan
+output.txt

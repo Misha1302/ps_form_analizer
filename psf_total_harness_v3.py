@@ -1082,6 +1082,231 @@ def gen_tl_full_analysis_stress(_: random.Random, __: int) -> Iterator[Case]:
     )
 
 
+
+
+def gen_modular_residue_filter_hard(_: random.Random, __: int) -> Iterator[Case]:
+    """Deterministic tests for small-modulus residue reasoning.
+
+    These cases are valid official inputs and mostly target a dangerous pattern:
+    returning "maybe" on large invariant-free nonlinear expressions just because
+    exhaustive iteration is too expensive. A correct modular filter can prove
+    several of them as "no" by checking residues modulo 4, 8, 9, 16, etc.
+    """
+    yield Case(
+        "modular_residue_filter_hard",
+        "huge_square_difference_two_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "i*i",
+                   "i*i + 2"),
+        "no",
+        "Difference of two squares is never 2: modulo 4, square residues are only 0 or 1."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "huge_square_difference_two_after_common_invariant_cancel_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "A + x*y + i*i",
+                   "A + y*x + i*i + 2"),
+        "no",
+        "The common invariant part cancels; the remaining square-difference-2 case is impossible modulo 4."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "huge_cube_difference_three_no",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1,
+                   "i*i*i",
+                   "i*i*i + 3"),
+        "no",
+        "Cubes modulo 9 are only 0, 1, and 8; a difference of two cubes can never be 3 modulo 9."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "huge_fourth_power_difference_two_no",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1,
+                   "i*i*i*i",
+                   "i*i*i*i + 2"),
+        "no",
+        "Fourth powers modulo 16 are only 0 or 1, so their difference cannot be 2."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "byte_window_turns_square_diff_two_into_yes",
+        make_input("i", 0, 2147483647, 1, 3, 1,
+                   "i*i",
+                   "i*i + 2"),
+        "yes",
+        "Same iteration: the first 3-byte access [i^2..i^2+2] reaches the second address i^2+2."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "huge_even_square_plus_one_vs_even_square_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "2*i*i + 1",
+                   "2*i*i"),
+        "no",
+        "Left address is always odd and right address is always even for unit-size accesses."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "nonzero_start_ap_square_difference_ten_no",
+        make_input("i", 5, 2147483647, 3, 1, 1,
+                   "i*i",
+                   "i*i + 10"),
+        "no",
+        "All reachable induction values are 2 mod 3; square differences are 0 mod 3, but 10 is 1 mod 3."
+    )
+    yield Case(
+        "modular_residue_filter_hard",
+        "nonzero_start_ap_square_difference_171_yes",
+        make_input("i", 5, 2147483647, 3, 1, 1,
+                   "i*i",
+                   "i*i + 171"),
+        "yes",
+        "Reachable witness exists: 14 and 5 are both 2 mod 3, and 14^2 - 5^2 = 171."
+    )
+
+
+def gen_unknown_residue_subgroup_hard(_: random.Random, __: int) -> Iterator[Case]:
+    """Cases where unknown invariants remain, but residues still prove no.
+
+    A weak solver often returns maybe as soon as it sees unknown variables. These
+    tests check that impossible residue classes are still recognized soundly.
+    """
+    yield Case(
+        "unknown_residue_subgroup_hard",
+        "mixed_unknown_even_vs_odd_no",
+        make_input("i", -1000000, 1000000, 1, 1, 1,
+                   "2*x*i*i + 4*y*i + 6*A*B",
+                   "2*c*i*i + 4*B*A + 1"),
+        "no",
+        "Every variable-dependent contribution to addr1-addr2 is even, but unit-size equality would require zero."
+    )
+    yield Case(
+        "unknown_residue_subgroup_hard",
+        "mixed_unknown_mod_six_plus_three_no",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1,
+                   "6*x*i*i + 12*y*i + 18*A*B + 3",
+                   "6*c*i*i + 12*d*i + 18*B*A"),
+        "no",
+        "The difference is always 3 modulo 6, so it cannot hit the unit-size zero interval."
+    )
+    yield Case(
+        "unknown_residue_subgroup_hard",
+        "mixed_unknown_mod_four_classes_no",
+        make_input("i", -5000, 5000, 1, 1, 1,
+                   "4*x*i*i + 4*y*i + 2",
+                   "4*A*i*i + 4*B"),
+        "no",
+        "The first-minus-second difference is always 2 modulo 4; exact unit-size equality is impossible."
+    )
+    yield Case(
+        "unknown_residue_subgroup_hard",
+        "byte_window_makes_mod_four_class_maybe",
+        make_input("i", 1, 1, 1, 3, 1,
+                   "4*x*i*i",
+                   "4*y*i*i + 2"),
+        "maybe",
+        "x=y gives overlap through the 3-byte first access, while far-apart x,y values are independent."
+    )
+    yield Case(
+        "unknown_residue_subgroup_hard",
+        "step_power_strengthens_unknown_gcd_no",
+        make_input("i", 0, 2147483646, 2, 1, 1,
+                   "x*i*i*i",
+                   "x*i*i*i + 4"),
+        "no",
+        "For even i, i^3 is divisible by 8; the difference x*(i1^3-i2^3)-4 is always 4 mod 8, never 0."
+    )
+    yield Case(
+        "unknown_residue_subgroup_hard",
+        "step_power_reachable_unknown_shift_yes",
+        make_input("i", 0, 2147483646, 2, 1, 1,
+                   "x*i*i*i",
+                   "x*i*i*i + 8*x"),
+        "yes",
+        "For every x choose i1=2,i2=0; 2^3-0^3=8, so the unknown-scaled shift is always matched."
+    )
+
+
+def gen_quadratic_special_solver_hard(_: random.Random, __: int) -> Iterator[Case]:
+    """Difference-of-squares style tests for exact or modular nonlinear solvers."""
+    yield Case(
+        "quadratic_special_solver_hard",
+        "large_square_witness_99_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "i*i",
+                   "i*i + 9801"),
+        "yes",
+        "Witness exists at i1=99,i2=0; a solver should not need a full scan of the huge range."
+    )
+    yield Case(
+        "quadratic_special_solver_hard",
+        "scaled_square_difference_eight_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "4*i*i",
+                   "4*i*i + 8"),
+        "no",
+        "Would require a difference of two squares equal to 2, which is impossible."
+    )
+    yield Case(
+        "quadratic_special_solver_hard",
+        "scaled_square_difference_twelve_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   "4*i*i",
+                   "4*i*i + 12"),
+        "yes",
+        "Witness exists: 2^2 - 1^2 = 3, so 4*(2^2-1^2)=12."
+    )
+    yield Case(
+        "quadratic_special_solver_hard",
+        "descending_ap_square_witness_yes",
+        make_input("i", 2147483647, 0, -1, 1, 1,
+                   "i*i",
+                   "i*i + 9801"),
+        "yes",
+        "Descending huge range still contains 99 and 0; witness 99^2-0^2=9801."
+    )
+    yield Case(
+        "quadratic_special_solver_hard",
+        "descending_ap_square_diff_two_no",
+        make_input("i", 2147483647, 0, -1, 1, 1,
+                   "i*i",
+                   "i*i + 2"),
+        "no",
+        "Same difference-of-squares modulo-4 impossibility, but with a negative induction step."
+    )
+
+
+def gen_zero_and_identity_structural_hard(_: random.Random, __: int) -> Iterator[Case]:
+    """Structural yes/no cases that should be solved before expensive scans."""
+    yield Case(
+        "zero_identity_structural_hard",
+        "huge_identical_cubic_with_common_unknown_yes",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1,
+                   "A + x*y + i*i*i",
+                   "y*x + A + i*i*i"),
+        "yes",
+        "Identical PSFs after commutative normalization must conflict on the same iteration, even over 2^32 values."
+    )
+    yield Case(
+        "zero_identity_structural_hard",
+        "huge_zero_cancellation_then_constant_no",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1,
+                   "x*i*i - x*i*i + 0*y*i*i*i + 5",
+                   "6"),
+        "no",
+        "All nonlinear unknown terms cancel or are killed by zero; only constants 5 and 6 remain."
+    )
+    yield Case(
+        "zero_identity_structural_hard",
+        "huge_same_iteration_byte_overlap_for_cubic_yes",
+        make_input("i", -2147483648, 2147483647, 1, 8, 1,
+                   "x*i*i*i + 100",
+                   "x*i*i*i + 107"),
+        "yes",
+        "Same iteration: the first 8-byte access covers the second address for every invariant value."
+    )
+
 # ---------------------------------------------------------------------------
 # Random exact-oracle and metamorphic generators
 # ---------------------------------------------------------------------------
@@ -2737,6 +2962,166 @@ def gen_tl_unknown_fast_paths(_: random.Random, __: int) -> Iterator[Case]:
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Aggressive boundary / edge generators
+# ---------------------------------------------------------------------------
+
+def gen_aggressive_byte_window(_: random.Random, __: int) -> Iterator[Case]:
+    """Systematic tests around the exact byte-overlap interval boundaries.
+
+    The oracle is trivial and exact: for constant addresses with
+    delta = addr1 - addr2, intersection exists iff
+    delta in [1 - size1, size2 - 1].
+    """
+    sizes = [1, 2, 3, 4, 7, 8, 16, 64, 2147483646, 2147483647]
+
+    for size1 in sizes:
+        for size2 in sizes:
+            left = 1 - size1
+            right = size2 - 1
+
+            for delta in [left - 1, left, left + 1, right - 1, right, right + 1]:
+                expected = "yes" if left <= delta <= right else "no"
+                yield Case(
+                    "aggr_byte_window",
+                    f"s1{size1}_s2{size2}_delta{delta}",
+                    make_input("i", 0, 0, 1, size1, size2, "0", str(-delta)),
+                    expected,
+                    "Aggressive byte-window boundary case: addr1-addr2 is exactly near "
+                    "[1-size1; size2-1]."
+                )
+
+
+def gen_aggressive_induction_edges(_: random.Random, __: int) -> Iterator[Case]:
+    """Official-contract induction boundary cases."""
+    yield Case(
+        "aggr_induction_edges",
+        "two_power_32_identity_yes",
+        make_input("i", -2147483648, 2147483647, 1, 1, 1, "i", "i"),
+        "yes",
+        "Exactly 2^32 effective induction values; identical PSFs must be yes."
+    )
+    yield Case(
+        "aggr_induction_edges",
+        "two_power_32_even_class_offset_one_no",
+        make_input("i", -2147483648, 2147483646, 2, 1, 1, "i", "i + 1"),
+        "no",
+        "All reachable induction values are even; unit-size +1 equality is impossible."
+    )
+    yield Case(
+        "aggr_induction_edges",
+        "plus_2_31_bound_minus_one_reached_yes",
+        make_input("i", -2147483647, 2147483648, 1, 1, 1, "i", "2147483647"),
+        "yes",
+        "The induction end may be +2^31, while PSF constants remain int32."
+    )
+    yield Case(
+        "aggr_induction_edges",
+        "descending_endpoint_reached_yes",
+        make_input("i", 2147483647, -2147483648, -5, 1, 1, "i", "-2147483648"),
+        "yes",
+        "Descending AP reaches INT_MIN exactly."
+    )
+    yield Case(
+        "aggr_induction_edges",
+        "descending_endpoint_not_reached_no",
+        make_input("i", 2147483647, -2147483648, -6, 1, 1, "i", "-2147483648"),
+        "no",
+        "Descending AP does not necessarily reach the right endpoint."
+    )
+
+
+def gen_aggressive_modular_power_edges(_: random.Random, __: int) -> Iterator[Case]:
+    """High-value modular residue cases near nonlinear/unknown weak spots."""
+    square_no_values = [2, 6, 10, 102, 1002, 2147483646]
+    for value in square_no_values:
+        yield Case(
+            "aggr_modular_power_edges",
+            f"square_difference_{value}_no",
+            make_input("i", 0, 2147483647, 1, 1, 1, "i*i", f"i*i + {value}"),
+            "no",
+            "Difference of two squares cannot be 2 mod 4; this is an invariant-free huge-range no-case."
+        )
+
+    square_yes_witnesses = [
+        (1, 1, 0),
+        (3, 2, 1),
+        (9, 3, 0),
+        (25, 5, 0),
+        (171, 14, 5),
+        (4096, 64, 0),
+        (9801, 99, 0),
+    ]
+    for value, i1, i2 in square_yes_witnesses:
+        yield Case(
+            "aggr_modular_power_edges",
+            f"square_difference_{value}_yes",
+            make_input("i", 0, 2147483647, 1, 1, 1, "i*i", f"i*i + {value}"),
+            "yes",
+            f"Constructive square witness: {i1}^2 - {i2}^2 = {value}."
+        )
+
+    for value in [3, 4, 5, 6]:
+        yield Case(
+            "aggr_modular_power_edges",
+            f"cube_difference_{value}_no",
+            make_input("i", -2147483648, 2147483647, 1, 1, 1, "i*i*i", f"i*i*i + {value}"),
+            "no",
+            "Cubes modulo 9 are only 0, 1, 8; this shift is impossible for a difference of two cubes."
+        )
+
+    yield Case(
+        "aggr_modular_power_edges",
+        "even_step_unknown_cube_shift_four_no",
+        make_input("i", 0, 2147483646, 2, 1, 1,
+                   "x*i*i*i",
+                   "x*i*i*i + 4"),
+        "no",
+        "Even induction values make i^3 divisible by 8; the remaining shift is 4 mod 8."
+    )
+    yield Case(
+        "aggr_modular_power_edges",
+        "even_step_unknown_cube_shift_eight_x_yes",
+        make_input("i", 0, 2147483646, 2, 1, 1,
+                   "x*i*i*i",
+                   "x*i*i*i + 8*x"),
+        "yes",
+        "For every x choose i1=2,i2=0; 2^3 - 0^3 = 8."
+    )
+
+
+def gen_aggressive_common_cancel_edges(_: random.Random, __: int) -> Iterator[Case]:
+    common = "A + x*y + B*B + 7*c"
+    yield Case(
+        "aggr_common_cancel_edges",
+        "common_cancel_square_diff_two_no",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   f"{common} + i*i",
+                   f"{common} + i*i + 2"),
+        "no",
+        "A large invariant-only common part cancels; square-difference-2 remains impossible."
+    )
+    yield Case(
+        "aggr_common_cancel_edges",
+        "common_cancel_square_witness_99_yes",
+        make_input("i", 0, 2147483647, 1, 1, 1,
+                   f"{common} + i*i",
+                   f"{common} + i*i + 9801"),
+        "yes",
+        "Common invariant-only part cancels; witness i1=99,i2=0 remains."
+    )
+    yield Case(
+        "aggr_common_cancel_edges",
+        "common_cancel_step_class_square_no",
+        make_input("i", 5, 2147483647, 3, 1, 1,
+                   f"{common} + i*i",
+                   f"{common} + i*i + 10"),
+        "no",
+        "Reachable values are 2 mod 3, so all square differences are 0 mod 3; shift 10 is impossible."
+    )
+
 # ---------------------------------------------------------------------------
 # Model-guided TL hunter
 # ---------------------------------------------------------------------------
@@ -3303,6 +3688,336 @@ def hunt_tl_cases(executable: str, args: argparse.Namespace) -> int:
 
     return 0 if total_failed == 0 else 1
 
+
+
+# ---------------------------------------------------------------------------
+# Adaptive WA hunter with metamorphic mutations
+# ---------------------------------------------------------------------------
+
+def case_lines(case: Case) -> Optional[List[str]]:
+    lines = case.input_text.splitlines()
+    if len(lines) != 4:
+        return None
+    return lines
+
+
+def induction_name_of_case(case: Case) -> str:
+    lines = case_lines(case)
+    if lines is None:
+        return "i"
+    first = lines[0].split()
+    return first[0] if first else "i"
+
+
+def safe_symbol_pool(induction_var: str) -> List[str]:
+    return [ch for ch in "xyzabcABCQpq" if ch != induction_var]
+
+
+def rebuilt_case(case: Case, kind: str, name_suffix: str, lines: List[str], reason: str) -> Case:
+    return Case(
+        kind,
+        case.name + name_suffix,
+        "\n".join(lines) + "\n",
+        case.expected,
+        reason,
+        )
+
+
+def mutate_add_common_invariant(case: Case, rng: random.Random) -> Optional[Case]:
+    lines = case_lines(case)
+    if lines is None:
+        return None
+    induction_var = induction_name_of_case(case)
+    pool = safe_symbol_pool(induction_var)
+    if len(pool) < 4:
+        return None
+    a, b, c, d = pool[:4]
+    common_left, common_right = rng.choice([
+        (a, a),
+        (f"{a}*{b}", f"{b}*{a}"),
+        (f"2*{a} + 3*{b}*{c}", f"3*{c}*{b} + 2*{a}"),
+        (f"{d}*{d} + {a}*{b}*{c}", f"{d}*{d} + {c}*{b}*{a}"),
+    ])
+    lines[2] = f"{common_left} + {lines[2]}"
+    lines[3] = f"{common_right} + {lines[3]}"
+    return rebuilt_case(
+        case,
+        "wa_mut_common_invariant",
+        "_common",
+        lines,
+        "Metamorphic: added algebraically equal invariant-only common expression to both PSFs."
+    )
+
+
+def mutate_add_zero_noise(case: Case, rng: random.Random) -> Optional[Case]:
+    lines = case_lines(case)
+    if lines is None:
+        return None
+    induction_var = induction_name_of_case(case)
+    pool = safe_symbol_pool(induction_var)
+    if len(pool) < 3:
+        return None
+    a, b, c = pool[:3]
+    noise = rng.choice([
+        f"0*{a}",
+        f"0*{a}*{induction_var}",
+        f"0*{a}*{induction_var}*{induction_var}",
+        f"0*{a}*{b}*{induction_var}*{induction_var}*{induction_var}",
+        f"{a} - {a}",
+        f"3*{b}*{c} - 3*{c}*{b}",
+        f"{a}*{b} - {b}*{a}",
+    ])
+    side = rng.choice([2, 3])
+    lines[side] = f"{lines[side]} + {noise}"
+    return rebuilt_case(
+        case,
+        "wa_mut_zero_noise",
+        "_zero",
+        lines,
+        "Metamorphic: added algebraically zero noise to one PSF."
+    )
+
+
+def mutate_swap_sides(case: Case) -> Optional[Case]:
+    lines = case_lines(case)
+    if lines is None:
+        return None
+    sizes = lines[1].split()
+    if len(sizes) != 2:
+        return None
+    lines[1] = f"{sizes[1]} {sizes[0]}"
+    lines[2], lines[3] = lines[3], lines[2]
+    return rebuilt_case(
+        case,
+        "wa_mut_swap_sides",
+        "_swap",
+        lines,
+        "Metamorphic: swapped the two memory operations; intersection is symmetric."
+    )
+
+
+def mutate_spacing(case: Case, rng: random.Random) -> Optional[Case]:
+    lines = case_lines(case)
+    if lines is None:
+        return None
+
+    def mutate_psf_spacing(psf: str) -> str:
+        plus = rng.choice(["+", " + ", "    +    "])
+        star = rng.choice(["*", " * ", "    *    "])
+        # Avoid touching '-' because it appears in negative constants and line 1.
+        return psf.replace("+", plus).replace("*", star)
+
+    lines[2] = mutate_psf_spacing(lines[2])
+    lines[3] = mutate_psf_spacing(lines[3])
+    return rebuilt_case(
+        case,
+        "wa_mut_spacing",
+        "_spacing",
+        lines,
+        "Metamorphic: changed whitespace around PSF operators."
+    )
+
+
+def mutate_split_simple_coefficients(case: Case, rng: random.Random) -> Optional[Case]:
+    lines = case_lines(case)
+    if lines is None:
+        return None
+    side = rng.choice([2, 3])
+    psf = lines[side]
+
+    # Split a simple coefficient prefix N*tail into A*tail + B*tail.
+    match = re.search(r"(?<![A-Za-z0-9_])([+-]?\d+)\s*\*\s*([A-Za-z](?:\s*\*\s*[A-Za-z])*)", psf)
+    if not match:
+        return None
+    coef = int(match.group(1))
+    if abs(coef) < 2:
+        return None
+    tail = match.group(2)
+    part = rng.randint(1, abs(coef) - 1)
+    if coef < 0:
+        part = -part
+    rest = coef - part
+    replacement = f"{part}*{tail} + {rest}*{tail}"
+    psf = psf[:match.start()] + replacement + psf[match.end():]
+    lines[side] = psf
+    return rebuilt_case(
+        case,
+        "wa_mut_split_coeff",
+        "_splitcoef",
+        lines,
+        "Metamorphic: split one coefficient into two equivalent terms."
+    )
+
+
+def mutate_case_preserving_expected(case: Case, rng: random.Random) -> List[Case]:
+    candidates: List[Optional[Case]] = [
+        mutate_add_common_invariant(case, rng),
+        mutate_add_zero_noise(case, rng),
+        mutate_swap_sides(case),
+        mutate_spacing(case, rng),
+        mutate_split_simple_coefficients(case, rng),
+    ]
+    result: List[Case] = []
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        if validate_case_contract(candidate, allow_risky=False):
+            continue
+        result.append(candidate)
+    return result
+
+
+def wa_danger_score(case: Case) -> int:
+    text = case.input_text
+    score = 0
+    for token in ["2147483647", "-2147483648", "2147483648"]:
+        if token in text:
+            score += 10
+    for token in ["*i*i*i", "* i * i * i", "i*i*i", "i*i*i*i"]:
+        if token in text:
+            score += 8
+    if case.expected == "maybe":
+        score += 6
+    if case.kind.startswith(("modular", "unknown", "mixed", "aggr_", "tl_")):
+        score += 5
+    if " + 1" in text or "+ 1" in text or "- 1" in text:
+        score += 2
+    return score
+
+
+def save_failed_case(case: Case, save_dir: Optional[Path], prefix_text: str) -> None:
+    if save_dir is None:
+        return
+    save_dir.mkdir(parents=True, exist_ok=True)
+    stem = safe_file_stem(f"{prefix_text}_{case.kind}_{case.name}")
+    (save_dir / f"{stem}.in").write_text(case.input_text, encoding="utf-8")
+    (save_dir / f"{stem}.ans").write_text(case.expected + "\n", encoding="utf-8")
+    (save_dir / f"{stem}.reason.txt").write_text(case.reason + "\n", encoding="utf-8")
+
+
+def initial_wa_hunt_candidates(seed: int, random_count: int, include_risky: bool) -> List[Case]:
+    rng = random.Random(seed ^ 0xFACEFEED)
+    cases = collect_cases(seed, random_count, include_risky=include_risky, include_tl=False)
+    for generator in [
+        gen_aggressive_byte_window,
+        gen_aggressive_induction_edges,
+        gen_aggressive_modular_power_edges,
+        gen_aggressive_common_cancel_edges,
+    ]:
+        cases.extend(list(generator(rng, random_count)))
+    cases = deduplicate_cases(cases)
+    cases.sort(key=wa_danger_score, reverse=True)
+    return cases
+
+
+def hunt_wa_cases(executable: str, args: argparse.Namespace) -> int:
+    rng = random.Random(args.seed ^ 0xC0FFEE)
+    frontier = initial_wa_hunt_candidates(args.seed, args.random_count_effective, args.include_risky)
+    if args.shuffle:
+        rng.shuffle(frontier)
+    else:
+        frontier.sort(key=wa_danger_score, reverse=True)
+    if args.wa_max_candidates > 0:
+        frontier = frontier[:args.wa_max_candidates]
+
+    total_failed = 0
+    total_executed = 0
+    interesting: List[Case] = []
+
+    for round_index in range(args.wa_rounds + 1):
+        if not frontier:
+            break
+        if not validate_cases(frontier, args.validate_contract, args.include_risky):
+            return 2
+
+        print("=" * 96)
+        print(f"WA hunter round {round_index}: {len(frontier)} candidate(s)")
+        next_frontier: List[Case] = []
+        started = time.perf_counter()
+
+        for index, case in enumerate(frontier, 1):
+            total_executed += 1
+            ok, stdout, stderr, returncode, fail_reason, elapsed = run_solution(
+                executable,
+                case,
+                args.timeout,
+                args.allow_stderr,
+                args.tl_limit,
+                args.strict_output,
+            )
+
+            if not ok:
+                total_failed += 1
+                print_case_debug(case, stdout, stderr, returncode, fail_reason, elapsed)
+                save_failed_case(case, args.save_fail_dir, f"wa_round{round_index}_{index:05d}")
+                interesting.append(case)
+                next_frontier.extend(mutate_case_preserving_expected(case, rng))
+                if args.stop_on_fail:
+                    return 1
+            else:
+                # Mutate a controlled fraction of passing but dangerous cases.
+                probability = args.wa_mutation_rate
+                if wa_danger_score(case) >= 15:
+                    probability = min(1.0, probability * 2.0)
+                if round_index < args.wa_rounds and rng.random() < probability:
+                    next_frontier.extend(mutate_case_preserving_expected(case, rng))
+
+            if args.progress != "off" and (index == 1 or index == len(frontier) or (args.progress_every > 0 and index % args.progress_every == 0)):
+                elapsed_total = time.perf_counter() - started
+                rate = index / elapsed_total if elapsed_total > 0 else 0.0
+                print(
+                    f"wa round={round_index} {index}/{len(frontier)} failed={total_failed} "
+                    f"rate={rate:.1f}/s current=[{case.kind}] {case.name}",
+                    flush=True,
+                )
+
+        if round_index >= args.wa_rounds:
+            break
+
+        for case in sorted(interesting[-args.wa_mutate_top:], key=wa_danger_score, reverse=True):
+            next_frontier.extend(mutate_case_preserving_expected(case, rng))
+
+        frontier = deduplicate_cases(next_frontier)
+        frontier.sort(key=wa_danger_score, reverse=True)
+        if args.wa_max_candidates > 0:
+            frontier = frontier[:args.wa_max_candidates]
+
+    print("=" * 96)
+    print(f"WA hunter total: executed={total_executed}, failed={total_failed}")
+    return 0 if total_failed == 0 else 1
+
+
+def run_aggressive(executable: str, args: argparse.Namespace, seeds: Sequence[int], random_count: int) -> int:
+    # Run the ordinary suite first, then both adaptive hunters.
+    old_include_tl = args.include_tl
+    old_shuffle = args.shuffle
+    old_profile = args.profile
+
+    args.include_tl = True
+    args.shuffle = True
+    args.profile = "brutal"
+    args.random_count_effective = random_count
+
+    status = run_normal_suite(executable, args, seeds, random_count)
+    if status != 0 and args.stop_on_fail:
+        return status
+
+    print("=" * 96)
+    print("Aggressive phase: TL hunter")
+    tl_status = hunt_tl_cases(executable, args)
+    if tl_status != 0 and args.stop_on_fail:
+        return tl_status
+
+    print("=" * 96)
+    print("Aggressive phase: WA hunter")
+    wa_status = hunt_wa_cases(executable, args)
+
+    args.include_tl = old_include_tl
+    args.shuffle = old_shuffle
+    args.profile = old_profile
+
+    return 0 if status == 0 and tl_status == 0 and wa_status == 0 else 1
+
 Generator = Callable[[random.Random, int], Iterator[Case]]
 
 FIXED_GENERATORS: List[Generator] = [
@@ -3336,6 +4051,14 @@ FIXED_GENERATORS: List[Generator] = [
     gen_complex_cancellation,
     gen_mixed_modulo_no,
     gen_interval_modulo_boundaries,
+    gen_modular_residue_filter_hard,
+    gen_unknown_residue_subgroup_hard,
+    gen_quadratic_special_solver_hard,
+    gen_zero_and_identity_structural_hard,
+    gen_aggressive_byte_window,
+    gen_aggressive_induction_edges,
+    gen_aggressive_modular_power_edges,
+    gen_aggressive_common_cancel_edges,
     gen_stress,
     gen_full_analysis_stress,
 ]
@@ -3661,6 +4384,56 @@ def run_cases(executable: str, cases: Sequence[Case], args: argparse.Namespace, 
             print(f"  {elapsed:8.4f}s  [{kind}] {name}")
     return failed, executed
 
+
+def run_normal_suite(
+        executable: Optional[str],
+        args: argparse.Namespace,
+        seeds: Sequence[int],
+        random_count: int,
+) -> int:
+    total_failed = 0
+    total_executed = 0
+
+    for seed_index, seed in enumerate(seeds):
+        cases = collect_cases(seed, random_count, args.include_risky, args.include_tl)
+        cases, error = filter_selected_cases(cases, args.only)
+        if error is not None:
+            print(error, file=sys.stderr)
+            return 2
+
+        if args.shuffle:
+            rng = random.Random(seed ^ 0xBAD5EED)
+            rng.shuffle(cases)
+
+        if not validate_cases(cases, args.validate_contract, args.include_risky):
+            return 2
+
+        if args.dump_dir is not None:
+            dump_target = args.dump_dir if len(seeds) == 1 else args.dump_dir / f"seed_{seed}"
+            dump_cases(cases, dump_target)
+            print(f"Dumped {len(cases)} cases to {dump_target}")
+
+        if not executable:
+            if seed_index == 0:
+                print("No executable was provided; generation/dump completed only.")
+            continue
+
+        if not os.path.exists(executable):
+            print(f"Executable not found: {executable}", file=sys.stderr)
+            return 2
+
+        failed, executed = run_cases(executable, cases, args, seed)
+        total_failed += failed
+        total_executed += executed
+        if failed and args.stop_on_fail:
+            break
+
+    if len(seeds) > 1 and executable:
+        print("=" * 96)
+        print(f"Multi-seed total: {total_executed}, passed: {total_executed - total_failed}, failed: {total_failed}")
+
+    return 0 if total_failed == 0 else 1
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Total PS-form task test harness")
     parser.add_argument("executable", nargs="?", help="Path to the compiled solution executable")
@@ -3717,6 +4490,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="Directory where slowest TL-hunter .in/.ans/.reason.txt files are saved")
     parser.add_argument("--hunt-max-candidates", type=int, default=1200,
                         help="Maximum TL-hunter candidates per round; 0 means unlimited")
+    parser.add_argument("--hunt-wa", action="store_true",
+                        help="Run adaptive WA hunting with metamorphic mutations instead of the normal test suite")
+    parser.add_argument("--aggressive", action="store_true",
+                        help="Run brutal normal suite, TL hunter, and WA hunter")
+    parser.add_argument("--wa-rounds", type=int, default=2,
+                        help="Number of WA mutation rounds after the initial frontier")
+    parser.add_argument("--wa-max-candidates", type=int, default=2500,
+                        help="Maximum WA-hunter candidates per round; 0 means unlimited")
+    parser.add_argument("--wa-mutate-top", type=int, default=50,
+                        help="How many recent failed/interesting cases are mutated per WA round")
+    parser.add_argument("--wa-mutation-rate", type=float, default=0.15,
+                        help="Probability of mutating a passing WA-hunter case")
     args = parser.parse_args(argv)
 
     random_count = args.random_count if args.random_count is not None else PROFILE_RANDOM_COUNTS[args.profile]
@@ -3737,10 +4522,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  {kind}")
         print("\nOptional groups:")
         print("  --include-tl     enables tl_iteration, tl_psf_shape, tl_affine_geometry, tl_affine_random, tl_unknown_fast, tl_guess_adversarial, tl_nonlinear_gcd_hard, tl_monotonic_scan_adversarial, tl_psf_max_valid_adversarial, tl_full_analysis_stress")
-        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers, n2_solver_contract_edges, guess_boundary_edges, empty_zero_psf_edges, monotonic_threshold_edges, full_analysis_stress")
+        print("  fixed targeted groups: nearest_induction_witness, witness_candidate_quality, global_gcd_no_hard, solver_order_blockers, n2_solver_contract_edges, guess_boundary_edges, empty_zero_psf_edges, monotonic_threshold_edges, modular_residue_filter_hard, unknown_residue_subgroup_hard, quadratic_special_solver_hard, zero_identity_structural_hard, full_analysis_stress")
         print("  --include-risky  enables risky_contract and risky_ub_sanitizer")
         print("  --strict-output  use for final-submit checks: no debug timing or extra stdout")
         print("  --hunt-tl        runs model-guided TL hunting: two-pointer, n2, guesser, monotonic, psf-shape, common-cancel")
+        print("  --hunt-wa        runs adaptive WA hunting with metamorphic mutations")
+        print("  --aggressive     runs brutal normal suite + TL hunter + WA hunter")
         return 0
 
     total_failed = 0
@@ -3755,45 +4542,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         return hunt_tl_cases(args.executable, args)
 
-    for seed_index, seed in enumerate(seeds):
-        cases = collect_cases(seed, random_count, args.include_risky, args.include_tl)
-        cases, error = filter_selected_cases(cases, args.only)
-        if error is not None:
-            print(error, file=sys.stderr)
-            return 2
-
-        if args.shuffle:
-            rng = random.Random(seed ^ 0xBAD5EED)
-            rng.shuffle(cases)
-
-        if not validate_cases(cases, args.validate_contract, args.include_risky):
-            return 2
-
-        if args.dump_dir is not None:
-            dump_target = args.dump_dir if len(seeds) == 1 else args.dump_dir / f"seed_{seed}"
-            dump_cases(cases, dump_target)
-            print(f"Dumped {len(cases)} cases to {dump_target}")
-
+    if args.hunt_wa:
         if not args.executable:
-            if seed_index == 0:
-                print("No executable was provided; generation/dump completed only.")
-            continue
-
+            print("--hunt-wa requires an executable", file=sys.stderr)
+            return 2
         if not os.path.exists(args.executable):
             print(f"Executable not found: {args.executable}", file=sys.stderr)
             return 2
+        return hunt_wa_cases(args.executable, args)
 
-        failed, executed = run_cases(args.executable, cases, args, seed)
-        total_failed += failed
-        total_executed += executed
-        if failed and args.stop_on_fail:
-            break
+    if args.aggressive:
+        if not args.executable:
+            print("--aggressive requires an executable", file=sys.stderr)
+            return 2
+        if not os.path.exists(args.executable):
+            print(f"Executable not found: {args.executable}", file=sys.stderr)
+            return 2
+        return run_aggressive(args.executable, args, seeds, random_count)
 
-    if len(seeds) > 1 and args.executable:
-        print("=" * 96)
-        print(f"Multi-seed total: {total_executed}, passed: {total_executed - total_failed}, failed: {total_failed}")
-
-    return 0 if total_failed == 0 else 1
+    return run_normal_suite(args.executable, args, seeds, random_count)
 
 
 if __name__ == "__main__":

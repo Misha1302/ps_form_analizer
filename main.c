@@ -268,7 +268,7 @@ bool has_modulo_in_range(i128 offset, i128 mod, i128 l, i128 r) {
     if (l > r) swap_i128(&l, &r);
     mod = abs_i128(mod);
 
-    i128 first_left = l + pos_mod(pos_mod(offset, mod) - pos_mod(l, mod), mod);
+    const i128 first_left = l + pos_mod(pos_mod(offset, mod) - pos_mod(l, mod), mod);
     return first_left <= r;
 }
 
@@ -297,7 +297,7 @@ i64 i64_to_rand(const i64 value) {
     static u64 salt = 0;
     if (salt == 0) salt = (u64) get_rand64();
 
-    return (i64) splitmix64(value + salt);
+    return (i64) splitmix64((u64) value + salt);
 }
 
 
@@ -311,7 +311,7 @@ bool is_variable_c(const char c) {
 }
 
 void remove_spaces(Str *str) {
-    char *data = calloc(str->len + 1, sizeof(char));
+    char *data = calloc((size_t) (str->len + 1), sizeof(char));
     i64 len = 0;
 
     for (i64 i = 0; i < str->len; i++) {
@@ -519,7 +519,7 @@ i64 calc_vars_hash_of_values(const LinkedListOfValues *values, bool include_numb
         }
 
         i64 v = is_variable(&cur->value) ? cur->value.str_value.data[0] : get_value_as_i64(cur);
-        hash += i64_to_rand(v);
+        hash += (u64) i64_to_rand(v);
 
         cur = cur->next_node;
     }
@@ -749,9 +749,9 @@ bool is_sorted_iterator_out_of_range(const SortedIterator *iterator) {
 // ------------------------ Cost guards ------------------------
 static const i128 N_SQUARED_COST_BUDGET = 25000000;
 static const i128 N_SCAN_COST_BUDGET = 25000000;
-static const f64 GUESS_BASE_BUDGET = 20000.0;
-static const i64 GUESS_MIN_RADIUS = 2;
-static const i64 GUESS_MAX_RADIUS = 256;
+static const f64 WITNESS_BASE_BUDGET = 20000.0;
+static const i64 WITNESS_MIN_RADIUS = 2;
+static const i64 WITNESS_MAX_RADIUS = 256;
 
 static i128 estimate_eval_cost_by_terms(i64 term_count) {
     term_count = max_i64(1, term_count);
@@ -815,13 +815,13 @@ void reserve_dict_capacity(LognDictionary *dict, i64 size) {
     if (dict->capacity <= 4) dict->capacity = size < 4 ? 4 : size;
 
     // safe for dict->keys == NULL
-    i64 *reallocated_keys = realloc(dict->keys, dict->capacity * sizeof(i64));
-    i64 *reallocated_values = realloc(dict->values, dict->capacity * sizeof(i64));
+    i64 *reallocated_keys = realloc(dict->keys, (size_t) dict->capacity * sizeof(i64));
+    i64 *reallocated_values = realloc(dict->values, (size_t) dict->capacity * sizeof(i64));
     assert(reallocated_keys != NULL);
     assert(reallocated_values != NULL);
 
-    memset(reallocated_keys + dict->count, 0, (dict->capacity - dict->count) * sizeof(i64));
-    memset(reallocated_values + dict->count, 0, (dict->capacity - dict->count) * sizeof(i64));
+    memset(reallocated_keys + dict->count, 0, (size_t) (dict->capacity - dict->count) * sizeof(i64));
+    memset(reallocated_values + dict->count, 0, (size_t) (dict->capacity - dict->count) * sizeof(i64));
 
     dict->keys = reallocated_keys, dict->values = reallocated_values;
 }
@@ -855,8 +855,8 @@ void set_or_insert_to_dict_by_index(LognDictionary *dict, const i64 key, const i
     if (not found) {
         reserve_dict_capacity(dict, dict->count + 1);
 
-        memmove(dict->keys + index + 2, dict->keys + index + 1, (dict->count - index - 1) * sizeof(i64));
-        memmove(dict->values + index + 2, dict->values + index + 1, (dict->count - index - 1) * sizeof(i64));
+        memmove(dict->keys + index + 2, dict->keys + index + 1, (size_t) (dict->count - index - 1) * sizeof(i64));
+        memmove(dict->values + index + 2, dict->values + index + 1, (size_t) (dict->count - index - 1) * sizeof(i64));
 
         index = index + 1;
         dict->keys[index] = key;
@@ -1585,6 +1585,90 @@ bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeSt
     return false;
 }
 
+bool has_unknown_coef(const LognDictionary *logn_dictionary) {
+    for (i64 i = 0; i < logn_dictionary->count; i++)
+        if (logn_dictionary->keys[i] != 0 and logn_dictionary->values[i] != 0)
+            return true;
+
+    return false;
+}
+
+i64 get_free_coef(const LognDictionary *logn_dictionary) {
+    for (i64 i = 0; i < logn_dictionary->count; i++)
+        if (logn_dictionary->keys[i] == 0)
+            return logn_dictionary->values[i];
+
+    return 0;
+}
+
+
+void nop(void) {
+}
+
+bool try_prove_disjoint_by_small_modules(MemoryRangeState state1, MemoryRangeState state2, Result *value) {
+    // if A = B then A = B mod every `mod`,
+    // so if A != B mod for any `mod` then `no` is guaranteed
+
+    i64 mods[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 27, 28, 29, 30, 32, 64, 127, 128};
+    i64 mods_cnt = sizeof(mods) / sizeof(mods[0]);
+    i64 l = 1 - state1.ps_form.mem_op_size;
+    i64 r = state2.ps_form.mem_op_size - 1;
+    if (l > r) swap_i64(&l, &r);
+
+    for (i64 mi = 0; mi < mods_cnt; mi++) {
+        i64 m = mods[mi];
+
+        for (i64 i = 0; i < m; i++) {
+            for (i64 j = 0; j < m; j++) {
+                i64 v1 = state1.induction.start + state1.induction.step * i;
+                i64 v2 = state2.induction.start + state2.induction.step * j;
+
+                i64 lind = state1.induction.start, rind = state1.induction.end;
+                if (lind > rind) swap_i64(&lind, &rind);
+
+                if (not(lind <= v1 and v1 <= rind) or not(lind <= v2 and v2 <= rind)) {
+                    continue;
+                }
+
+                state1.current_induction_value = v1, state2.current_induction_value = v2;
+                LognDictionary monomes_to_coefs = {NULL,NULL, 0, 0};
+                get_sub_monomes_info_for_current_induction(&state1, &state2, &monomes_to_coefs);
+
+                bool has_unknown_c = has_unknown_coef(&monomes_to_coefs);
+                i64 free_coef = get_free_coef(&monomes_to_coefs);
+
+                if (has_unknown_c) {
+                    i64 unknown_g = m;
+                    for (i64 k = 0; k < monomes_to_coefs.count; k++)
+                        if (monomes_to_coefs.keys[k] != 0 and monomes_to_coefs.values[k] != 0)
+                            unknown_g = (i64) gcd(unknown_g, monomes_to_coefs.values[k]);
+
+                    free_dict(&monomes_to_coefs);
+                    if (has_modulo_in_range(free_coef, unknown_g, l, r)) {
+                        goto try_next_mode;
+                    }
+                } else {
+                    i64 v_m = (i64) pos_mod(free_coef, m);
+
+                    free_dict(&monomes_to_coefs);
+                    if (has_modulo_in_range(v_m, m, l, r)) {
+                        goto try_next_mode;
+                    }
+                }
+            }
+        }
+
+
+        *value = ResultNoIntersection;
+        return true;
+
+    try_next_mode:
+        nop();
+    }
+
+    return false;
+}
+
 // Runs cheap global checks before iteration-based solvers.
 //
 // These checks try to prove disjointness by numeric ranges, then by a common
@@ -1593,6 +1677,9 @@ bool try_solve_by_common_gcd(const MemoryRangeState *state1, const MemoryRangeSt
 // monotonic scanning, full pair scanning, or witness search.
 bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState *state2, Result *value) {
     if (try_prove_disjoint_by_numeric_range(state1, state2, value))
+        return true;
+
+    if (try_prove_disjoint_by_small_modules(*state1, *state2, value))
         return true;
 
     if (try_solve_by_common_gcd(state1, state2, value))
@@ -1604,7 +1691,7 @@ bool try_solve_for_const(const MemoryRangeState *state1, const MemoryRangeState 
 bool try_get_all_unique_numbers(const MemoryRangeState *state1, const MemoryRangeState *state2, i64 *size,
                                 i64 **numbers) {
     const i64 capacity = size_of_list(state1) + size_of_list(state2) + 1;
-    *numbers = calloc(capacity, sizeof(i64));
+    *numbers = calloc((size_t) capacity, sizeof(i64));
 
     i64 xors = 0, prev_xors = 0, prev_prev_xors = 0;
 
@@ -1711,10 +1798,10 @@ bool try_find_numeric_intersection_witness(MemoryRangeState state1, MemoryRangeS
     i64 step = state1.induction.step;
     i64 sz = size_of_list(&state1) + size_of_list(&state2);
 
-    f64 c = GUESS_BASE_BUDGET / (f64) sz / (f64) size / (f64) size;
+    f64 c = WITNESS_BASE_BUDGET / (f64) sz / (f64) size / (f64) size;
     f64 constants_step = 1 / c < 1 ? 1 : 1 / c;
 
-    i64 steps_left_right = clamp(GUESS_MIN_RADIUS, GUESS_MAX_RADIUS, sqrt_i64((i64) c));
+    i64 steps_left_right = clamp(WITNESS_MIN_RADIUS, WITNESS_MAX_RADIUS, sqrt_i64((i64) c));
     LognDictionary mem = {NULL,NULL, 0, 0};
 
     for (f64 i_f = 0; ; i_f += constants_step) {
